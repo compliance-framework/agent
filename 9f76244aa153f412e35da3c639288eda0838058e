@@ -3,3 +3,6 @@ lisa-design:
 - cmd.toRuntime refuses enabled `type: effector` plugins until the cmd wiring PR (effector mode) replaces the guard: the replaced api's agentconfig accepts effector plugins, and without the guard the agent would schedule one as a collector.
 - The proto carries the whole phase 1 contract (params_schema, EffectRequest.params, HandleExternal, ListTargets, Observe, GetContext) in this first PR so it is generated once; optional RPCs answer Unimplemented, as runner's GRPCServer.Init does.
 - Parameter names are kept as read (PoC follow-up 7): the plugin contract (package doc and Capability.params_schema comment) requires lowercase snake_case parameter names instead of the agent preserving case.
+
+lisa-selfreview:
+- pass 1 (strict): approve, no findings. GO-MOD-001 (replace) is a recorded design decision (user override).
