@@ -11,15 +11,23 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/pkg/effector/targets"
 	"github.com/google/uuid"
 	"github.com/hashicorp/go-hclog"
 )
 
+// Reporter sends a result for one generation of an effect to the API.
+type Reporter interface {
+	Report(ctx context.Context, effectID string, generation int64, result *proto.Result) error
+}
+
 // Options configure a Runtime.
 type Options struct {
 	Logger   hclog.Logger
 	Launcher Launcher
+	// Reporter receives every Result (nil: results are only logged).
+	Reporter Reporter
 
 	// API returns the API client (nil: run without the API: no registration, fetch,
 	// status reports or staleness).
@@ -28,6 +36,8 @@ type Options struct {
 	InstanceID uuid.UUID
 
 	// Test seams (zero: defaults).
+	RetryBase, RetryMax     time.Duration
+	DrainTimeoutOverride    time.Duration
 	RestartBase, RestartMax time.Duration
 	CheckInterval           time.Duration
 	PingTimeout             time.Duration
@@ -37,9 +47,11 @@ type Options struct {
 	SkipListenerForTests bool
 }
 
-// pluginRT is the runtime state of one plugin.
+// pluginRT is the runtime state of one plugin: its spec, call queue and reconcile gate.
 type pluginRT struct {
 	spec atomic.Pointer[PluginSpec]
+	gate *sync.RWMutex
+	q    *queue
 }
 
 // Runtime runs effector plugins: supervised processes, the listener, the in-memory effects
@@ -158,8 +170,8 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	r.closing.Store(false)
 	r.fetched.Store(false)
 	for _, name := range sortedKeys(cfg.Plugins) {
-		if err := r.startPlugin(ctx, cfg.Plugins[name]); err != nil {
-			r.stopAllLocked()
+		if err := r.startPlugin(ctx, cfg.Plugins[name], true); err != nil {
+			r.stopAllLocked(ctx)
 			r.cancel()
 			return err
 		}
@@ -167,7 +179,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	r.cfg.Store(cfg)
 	r.registry.Store(NewRegistry(cfg))
 	if err := r.startServices(cfg); err != nil {
-		r.stopAllLocked()
+		r.stopAllLocked(ctx)
 		r.cancel()
 		return err
 	}
@@ -180,38 +192,76 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	return nil
 }
 
-// startPlugin starts spec's process.
-func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec) error {
-	rt := &pluginRT{}
+// startPlugin starts spec's process and its queue (paused when paused is true).
+func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec, paused bool) error {
+	rt := &pluginRT{gate: &sync.RWMutex{}}
 	rt.spec.Store(spec)
-	if err := r.sup.Start(ctx, spec); err != nil {
-		return err
+	rt.q = newQueue(r.ctx, spec.MaxConcurrency, r.execFor(spec.Name), rt.gate)
+	if r.opts.RetryBase > 0 {
+		rt.q.retryBase = r.opts.RetryBase
+	}
+	if r.opts.RetryMax > 0 {
+		rt.q.retryMax = r.opts.RetryMax
+	}
+	if paused {
+		rt.q.Pause()
 	}
 	r.pmu.Lock()
 	r.plugins[spec.Name] = rt
 	r.pmu.Unlock()
+	if err := r.sup.Start(ctx, spec); err != nil {
+		r.pmu.Lock()
+		delete(r.plugins, spec.Name)
+		r.pmu.Unlock()
+		rt.q.Stop()
+		return err
+	}
 	return nil
 }
 
-// stopPlugin stops a plugin.
-func (r *Runtime) stopPlugin(name string) {
+// stopPlugin drains (up to its apply timeout) and stops a plugin.
+func (r *Runtime) stopPlugin(ctx context.Context, name string) {
+	rt := r.plugin(name)
+	if rt == nil {
+		return
+	}
+	rt.q.Pause()
+	dctx, cancel := context.WithTimeout(ctx, r.drainTimeout(rt.spec.Load()))
+	if !rt.q.Drain(dctx) {
+		r.logger.Warn("Timed out waiting for effector plugin calls to finish", "plugin", name)
+	}
+	cancel()
+	rt.q.Stop()
 	r.sup.Stop(name)
 	r.pmu.Lock()
 	delete(r.plugins, name)
 	r.pmu.Unlock()
 }
 
-func (r *Runtime) stopAllLocked() {
+func (r *Runtime) drainTimeout(spec *PluginSpec) time.Duration {
+	if r.opts.DrainTimeoutOverride > 0 {
+		return r.opts.DrainTimeoutOverride
+	}
+	if spec == nil {
+		return DefaultConfigureTimeout
+	}
+	return spec.ApplyTimeout
+}
+
+// stopAllLocked stops every plugin, in parallel.
+func (r *Runtime) stopAllLocked(ctx context.Context) {
 	r.pmu.RLock()
 	names := slices.Sorted(maps.Keys(r.plugins))
 	r.pmu.RUnlock()
+	var wg sync.WaitGroup
 	for _, name := range names {
-		r.stopPlugin(name)
+		wg.Go(func() { r.stopPlugin(ctx, name) })
 	}
+	wg.Wait()
 }
 
-// Shutdown stops accepting deliveries (503, /readyz fails), then stops the plugins and the
-// listener.
+// Shutdown stops accepting deliveries (503, /readyz fails), lets in-flight calls finish up
+// to their timeout, then stops the plugins and the listener.
 func (r *Runtime) Shutdown(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -220,7 +270,7 @@ func (r *Runtime) Shutdown(ctx context.Context) {
 	}
 	r.closing.Store(true)
 	r.ready.Store(false)
-	r.stopAllLocked()
+	r.stopAllLocked(ctx)
 	r.stopServices(ctx)
 	r.cancel()
 	r.bg.Wait()
@@ -230,13 +280,34 @@ func (r *Runtime) Shutdown(ctx context.Context) {
 }
 
 // bootstrap runs the startup steps after the plugins are up: register and fetch every
-// effect when an API is configured, then report ready.
+// effect when an API is configured, apply or clear what's behind, then report ready.
 func (r *Runtime) bootstrap(ctx context.Context) {
 	if !r.startupSync(ctx) {
 		return
 	}
+	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.Resume() })
+	r.waitIdle(ctx)
+	if ctx.Err() != nil {
+		return
+	}
 	r.ready.Store(true)
 	r.logger.Info("Effector runtime ready")
+}
+
+// waitIdle waits until every plugin's queue has nothing queued or in flight.
+func (r *Runtime) waitIdle(ctx context.Context) {
+	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.WaitIdle(ctx) })
+}
+
+func (r *Runtime) forEachPlugin(fn func(name string, rt *pluginRT)) {
+	r.pmu.RLock()
+	names := slices.Sorted(maps.Keys(r.plugins))
+	r.pmu.RUnlock()
+	for _, name := range names {
+		if rt := r.plugin(name); rt != nil {
+			fn(name, rt)
+		}
+	}
 }
 
 // pluginOf returns the action and the plugin that owns it, via the registry.
@@ -250,13 +321,13 @@ func (r *Runtime) pluginOf(action string) (*ActionSpec, *pluginRT, bool) {
 }
 
 // Accept checks a delivered effect against the registry (410), the action's targets (403),
-// the plugin's availability (503) and the held generation (409), then stores it (202). A
-// duplicate of the held generation is answered 202.
+// the plugin's availability (503) and the held generation (409), then stores and queues it
+// (202). A duplicate of the held generation is answered 202 without queuing.
 func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	if r.closing.Load() {
 		return DeliveryOutcome{http.StatusServiceUnavailable, "shutting-down"}
 	}
-	a, _, ok := r.pluginOf(e.Action())
+	a, rt, ok := r.pluginOf(e.Action())
 	if !ok {
 		return DeliveryOutcome{http.StatusGone, "unknown-action"}
 	}
@@ -269,9 +340,13 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	if !r.sup.Ready(a.Plugin) {
 		return DeliveryOutcome{http.StatusServiceUnavailable, "plugin-unavailable"}
 	}
-	if r.store.Offer(e) == OfferStale {
+	switch r.store.Offer(e) {
+	case OfferStale:
 		return DeliveryOutcome{http.StatusConflict, "older-generation"}
+	case OfferDuplicate:
+		return DeliveryOutcome{Status: http.StatusAccepted}
 	}
+	rt.q.Enqueue(Task{EffectID: e.ID(), Generation: e.Generation()})
 	return DeliveryOutcome{Status: http.StatusAccepted}
 }
 

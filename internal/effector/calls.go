@@ -1,0 +1,61 @@
+package effector
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// validStatuses are the statuses a plugin may return.
+var validStatuses = []string{ef.StatusInProgress, ef.StatusWaiting, ef.StatusApplied, ef.StatusFailed, ef.StatusDismissed}
+
+// failedResult is a failed Result with message.
+func failedResult(message string) *proto.Result {
+	return &proto.Result{Status: ef.StatusFailed, Message: message}
+}
+
+// callEffect calls Apply or Clear for e with req and the plugin's apply timeout. Errors
+// and timeouts become failed results ("timeout" for a timeout).
+func callEffect(ctx context.Context, client Plugin, spec *PluginSpec, e *Entry, req *proto.EffectRequest) *proto.Result {
+	cctx, cancel := context.WithTimeout(ctx, spec.ApplyTimeout)
+	defer cancel()
+	var res *proto.Result
+	var err error
+	if e.Method() == MethodClear {
+		res, err = client.Clear(cctx, req)
+	} else {
+		res, err = client.Apply(cctx, req)
+	}
+	return normalizeResult(cctx, res, err)
+}
+
+// normalizeResult turns a call's outcome into a Result a report can carry.
+func normalizeResult(ctx context.Context, res *proto.Result, err error) *proto.Result {
+	switch {
+	case err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded):
+		return failedResult("timeout")
+	case err != nil:
+		return failedResult(status.Convert(err).Message())
+	case res == nil:
+		return failedResult("the plugin returned no result")
+	case !slices.Contains(validStatuses, res.GetStatus()):
+		return failedResult(fmt.Sprintf("the plugin returned an unknown status %q", res.GetStatus()))
+	}
+	return res
+}
+
+// effectRequest builds the request for an effect: the action, its config, the effect
+// document (the effect object's JSON) and the action's resolved on_clear.
+func effectRequest(a *ActionSpec, e *Entry, onClear string) (*proto.EffectRequest, error) {
+	cfg, err := toStruct(a.Config)
+	if err != nil {
+		return nil, fmt.Errorf("action %s config: %w", a.Name, err)
+	}
+	return &proto.EffectRequest{Action: a.Name, ActionConfig: cfg, EffectDocument: e.Doc, OnClear: onClear}, nil
+}
