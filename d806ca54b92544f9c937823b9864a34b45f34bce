@@ -1,0 +1,5 @@
+lisa-design:
+- Effector mode activates only with an enabled `type: effector` plugin (which agentconfig validation ties to `daemon: true` and the `effector` block); a collector-only config creates no runtime, no listener and sends the heartbeat exactly as before (TestApplyEffectors_CollectorOnlyStartsNothing, TestSetupCron_SkipsEffectorPlugins, golden config tests).
+- The runtime outlives configuration reloads: each daemon (re)start applies the new config to it (only changed plugins are touched); it stops only on process exit.
+- Effector plugins are excluded from agentConfigurationHash, so collector evidence labels don't change when effectors are added.
+- validate starts plugins with a helper that holds no effects and never contacts the API.
