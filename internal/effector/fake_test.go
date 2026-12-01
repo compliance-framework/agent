@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -25,6 +26,13 @@ type fakePlugin struct {
 	helper   ef.HelperServer
 	apply    func(ctx context.Context, e map[string]any) (*proto.Result, error)
 	validate []string
+	onClears []string // EffectRequest.on_clear of each Apply/Clear
+}
+
+func (p *fakePlugin) OnClears() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.onClears...)
 }
 
 func (p *fakePlugin) record(s string) {
@@ -69,6 +77,7 @@ func (p *fakePlugin) call(ctx context.Context, method string, req *proto.EffectR
 	}
 	p.record(fmt.Sprintf("%s:%v:%v", method, doc["id"], doc["generation"]))
 	p.mu.Lock()
+	p.onClears = append(p.onClears, req.GetOnClear())
 	apply := p.apply
 	p.mu.Unlock()
 	if apply != nil {
@@ -78,11 +87,11 @@ func (p *fakePlugin) call(ctx context.Context, method string, req *proto.EffectR
 }
 
 func (p *fakePlugin) Apply(ctx context.Context, req *proto.EffectRequest) (*proto.Result, error) {
-	return p.call(ctx, "Apply", req)
+	return p.call(ctx, MethodApply, req)
 }
 
 func (p *fakePlugin) Clear(ctx context.Context, req *proto.EffectRequest) (*proto.Result, error) {
-	return p.call(ctx, "Clear", req)
+	return p.call(ctx, MethodClear, req)
 }
 
 func (p *fakePlugin) Reconcile(_ context.Context, req *proto.ReconcileRequest) (*proto.ReconcileResponse, error) {
@@ -146,6 +155,36 @@ func (l *fakeLauncher) Launches() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.launches
+}
+
+// recordingReporter records reports.
+type recordingReporter struct {
+	mu      sync.Mutex
+	reports []string // "id:gen:status:message"
+	err     error
+}
+
+func (r *recordingReporter) Report(_ context.Context, id string, gen int64, res *proto.Result) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.reports = append(r.reports, fmt.Sprintf("%s:%d:%s:%s", id, gen, res.GetStatus(), res.GetMessage()))
+	return r.err
+}
+
+func (r *recordingReporter) Reports() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.reports...)
+}
+
+func countPrefix(list []string, prefix string) int {
+	n := 0
+	for _, s := range list {
+		if strings.HasPrefix(s, prefix) {
+			n++
+		}
+	}
+	return n
 }
 
 func testPluginConfig() (*agentconfig.Effector, map[string]*agentconfig.Plugin) {

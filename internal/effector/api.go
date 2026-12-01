@@ -216,6 +216,19 @@ func listEntries(ctx context.Context, client API) ([]*Entry, error) {
 	return entries, nil
 }
 
+// enqueueBehind queues Apply or Clear for the entries the API has no status for at their
+// current generation.
+func (r *Runtime) enqueueBehind(entries []*Entry) {
+	for _, e := range entries {
+		if !e.Behind() || r.store.Generation(e.ID()) != e.Generation() {
+			continue
+		}
+		if _, rt, ok := r.pluginOf(e.Action()); ok {
+			rt.q.Enqueue(Task{EffectID: e.ID(), Generation: e.Generation()})
+		}
+	}
+}
+
 // startupSync registers (retrying) and fetches every effect (retrying), then queues what's
 // behind (startup steps 2-4).
 func (r *Runtime) startupSync(ctx context.Context) bool {
@@ -235,7 +248,7 @@ func (r *Runtime) startupSync(ctx context.Context) bool {
 		return false
 	}
 	r.fetched.Store(true)
-	r.logger.Debug("Startup fetch done", "effects", len(fetched))
+	r.enqueueBehind(fetched)
 	return true
 }
 
@@ -264,8 +277,8 @@ func (r *Runtime) HandleHeartbeat(resp *sdktypes.HeartbeatResponse) {
 	}
 }
 
-// Resync fetches every effect again in the background and replaces memory. Concurrent
-// requests collapse into one.
+// Resync fetches every effect again in the background, replaces memory and queues what is
+// new and behind. Concurrent requests collapse into one.
 func (r *Runtime) Resync() {
 	if !r.Running() || !r.apiState.resyncing.CompareAndSwap(false, true) {
 		return
@@ -275,8 +288,11 @@ func (r *Runtime) Resync() {
 		defer r.bg.Done()
 		defer r.apiState.resyncing.Store(false)
 		r.logger.Info("Resync requested by the API")
-		if _, _, err := r.Fetch(r.ctx); err != nil {
+		_, changed, err := r.Fetch(r.ctx)
+		if err != nil {
 			r.logger.Error("Resync fetch failed; the next heartbeat asks again", "error", err)
+			return
 		}
+		r.enqueueBehind(changed)
 	}()
 }

@@ -11,25 +11,34 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newTestRuntime starts a runtime over fakeLaunchers of p, without the listener or an API.
-func newTestRuntime(t *testing.T, p *fakePlugin) (*Runtime, *fakeLauncher) {
+// newTestRuntime starts a runtime over fakeLaunchers of p, without the listener or an API,
+// reporting results to rep.
+func newTestRuntime(t *testing.T, p *fakePlugin, rep Reporter) (*Runtime, *fakeLauncher) {
+	t.Helper()
+	return newTestRuntimeWith(t, p, rep, testConfig(t))
+}
+
+func newTestRuntimeWith(t *testing.T, p *fakePlugin, rep Reporter, cfg *Config) (*Runtime, *fakeLauncher) {
 	t.Helper()
 	l := &fakeLauncher{plugin: p}
 	r := New(Options{
 		Launcher:             l,
+		Reporter:             rep,
+		RetryBase:            20 * time.Millisecond,
+		RetryMax:             40 * time.Millisecond,
 		RestartBase:          10 * time.Millisecond,
 		CheckInterval:        10 * time.Millisecond,
 		PingTimeout:          50 * time.Millisecond,
 		SkipListenerForTests: true,
 	})
-	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	require.NoError(t, r.Apply(t.Context(), cfg))
 	t.Cleanup(func() { r.Shutdown(context.Background()) })
 	waitUntil(t, "ready", r.Ready)
 	return r, l
 }
 
 func TestRuntime_AcceptOutcomes(t *testing.T) {
-	r, _ := newTestRuntime(t, &fakePlugin{})
+	r, _ := newTestRuntime(t, &fakePlugin{}, nil)
 	unknown := effectDoc("e4", 1, "activated", "active", "slack-channel:#platform-a")
 	unknown.Effect.Action.EffectorAction = "nope"
 	cases := []struct {
@@ -68,7 +77,7 @@ func TestRuntime_AcceptOutcomes(t *testing.T) {
 // TestRuntime_ValuePatternAnchored: a value_pattern written without anchors still has to
 // match the whole value, as the API matches it.
 func TestRuntime_ValuePatternAnchored(t *testing.T) {
-	r, _ := newTestRuntime(t, &fakePlugin{valuePattern: "#[a-z-]+"})
+	r, _ := newTestRuntime(t, &fakePlugin{valuePattern: "#[a-z-]+"}, nil)
 	assert.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-ok")))
 	assert.Equal(t, DeliveryOutcome{http.StatusForbidden, "target-value-invalid"}, r.Accept(effectDoc("e2", 1, "activated", "active", "slack-channel:#platform-ok.evil")))
 }
