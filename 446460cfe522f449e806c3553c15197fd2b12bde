@@ -1,0 +1,2 @@
+lisa-design:
+- go.sum is left without entries for api v0.23.0-rc1: the tag doesn't exist yet, so go mod tidy can't run. Once the rc is cut, run go mod tidy on this branch (adds the rc's sums, may bump indirect versions) and make check-opa-version before merging.
