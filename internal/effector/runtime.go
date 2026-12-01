@@ -53,6 +53,7 @@ type Options struct {
 	PingTimeout              time.Duration
 	BootstrapRetryBase       time.Duration
 	BootstrapRetryMax        time.Duration
+	StalenessCheckInterval   time.Duration
 	// SkipListenerForTests runs without the HTTP listener.
 	SkipListenerForTests bool
 }
@@ -83,6 +84,7 @@ type Runtime struct {
 	logger   hclog.Logger
 	store    *Store
 	sup      *Supervisor
+	metrics  *Metrics
 	verifier *Verifier
 	receiver *Receiver
 
@@ -128,11 +130,13 @@ func New(opts Options) *Runtime {
 	if opts.Reporter == nil && opts.API != nil {
 		r.opts.Reporter = apiReporter{r: r}
 	}
+	r.metrics = NewMetrics(r.LastContact)
 	r.sup = &Supervisor{
 		Launcher:      opts.Launcher,
 		Logger:        opts.Logger,
 		Helper:        r.helperFor,
 		OnRestart:     r.onRestart,
+		Metrics:       r.metrics,
 		RestartBase:   opts.RestartBase,
 		RestartMax:    opts.RestartMax,
 		CheckInterval: opts.CheckInterval,
@@ -160,8 +164,11 @@ func (r *Runtime) ListenAddr() string {
 
 // Handler returns the listener's HTTP handler (for tests and embedding).
 func (r *Runtime) Handler() http.Handler {
-	return (&Receiver{Deliveries: r, Verifier: r.verifier, Logger: r.logger}).Handler()
+	return (&Receiver{Deliveries: r, Verifier: r.verifier, Metrics: r.metrics, Logger: r.logger}).Handler()
 }
+
+// Metrics returns the runtime's metrics.
+func (r *Runtime) Metrics() *Metrics { return r.metrics }
 
 // Ready reports whether startup completed (plugins configured, first fetch processed).
 func (r *Runtime) Ready() bool { return r.ready.Load() && !r.closing.Load() }
@@ -396,6 +403,7 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	case OfferDuplicate:
 		return DeliveryOutcome{Status: http.StatusAccepted}
 	}
+	r.updateHeld()
 	rt.q.Enqueue(Task{EffectID: e.ID(), Generation: e.Generation()})
 	return DeliveryOutcome{Status: http.StatusAccepted}
 }

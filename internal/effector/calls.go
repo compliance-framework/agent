@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
@@ -22,17 +23,21 @@ func failedResult(message string) *proto.Result {
 
 // callEffect calls Apply or Clear for e with req and the plugin's apply timeout. Errors
 // and timeouts become failed results ("timeout" for a timeout).
-func callEffect(ctx context.Context, client Plugin, spec *PluginSpec, e *Entry, req *proto.EffectRequest) *proto.Result {
+func callEffect(ctx context.Context, client Plugin, spec *PluginSpec, e *Entry, req *proto.EffectRequest, m *Metrics) *proto.Result {
+	method := e.Method()
 	cctx, cancel := context.WithTimeout(ctx, spec.ApplyTimeout)
 	defer cancel()
+	start := time.Now()
 	var res *proto.Result
 	var err error
-	if e.Method() == MethodClear {
+	if method == MethodClear {
 		res, err = client.Clear(cctx, req)
 	} else {
 		res, err = client.Apply(cctx, req)
 	}
-	return normalizeResult(cctx, res, err)
+	res = normalizeResult(cctx, res, err)
+	m.call(spec.Name, method, res.GetStatus(), time.Since(start))
+	return res
 }
 
 // normalizeResult turns a call's outcome into a Result a report can carry.

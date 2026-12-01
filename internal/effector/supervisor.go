@@ -59,6 +59,7 @@ type Supervisor struct {
 	Logger        hclog.Logger
 	Helper        func(plugin string) ef.HelperServer
 	OnRestart     func(plugin string)
+	Metrics       *Metrics
 	RestartBase   time.Duration
 	RestartMax    time.Duration
 	CheckInterval time.Duration
@@ -309,6 +310,7 @@ func (s *Supervisor) restart(sp *supervised) bool {
 			return false
 		case <-time.After(delay):
 		}
+		s.Metrics.pluginRestart(sp.name)
 		ctx, cancel := context.WithCancel(context.Background())
 		go func() {
 			select {

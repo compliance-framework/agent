@@ -12,6 +12,7 @@ import (
 
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/hashicorp/go-hclog"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 )
 
 // MaxWebhookBytes bounds a delivery body.
@@ -40,10 +41,12 @@ type Deliveries interface {
 	Ready() bool
 }
 
-// Receiver is the effector listener: POST /v1/webhook, GET /healthz and /readyz.
+// Receiver is the effector listener: POST /v1/webhook, GET /healthz, /readyz and, with
+// Metrics, /metrics.
 type Receiver struct {
 	Deliveries Deliveries
 	Verifier   *Verifier
+	Metrics    *Metrics // nil: no /metrics, nothing counted
 	Logger     hclog.Logger
 
 	srv  *http.Server
@@ -65,6 +68,9 @@ func (rc *Receiver) Handler() http.Handler {
 		}
 		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not-ready"})
 	})
+	if rc.Metrics != nil {
+		mux.Handle("GET /metrics", promhttp.HandlerFor(rc.Metrics.Registry, promhttp.HandlerOpts{}))
+	}
 	return protocolHeader(mux)
 }
 
@@ -89,13 +95,15 @@ func (rc *Receiver) logger() hclog.Logger {
 	return rc.Logger
 }
 
-// reject answers an error.
+// reject answers an error and counts it.
 func (rc *Receiver) reject(w http.ResponseWriter, code int, reason, message string) {
+	rc.Metrics.reject(reason)
 	rc.logger().Debug("Delivery rejected", "status", code, "reason", reason, "message", message)
 	writeJSON(w, code, map[string]string{"error": reason, "message": message})
 }
 
 func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
+	rc.Metrics.delivery()
 	if v := r.Header.Get(sdktypes.EffectorProtocolHeader); v != "" && v != sdktypes.EffectorProtocolVersion {
 		rc.reject(w, http.StatusBadRequest, "unsupported-protocol", "unsupported "+sdktypes.EffectorProtocolHeader+" "+v)
 		return
