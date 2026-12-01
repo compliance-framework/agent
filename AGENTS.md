@@ -50,7 +50,7 @@ make proto-gen             # buf generate; needs the buf CLI and network access 
 make check-proto           # proto-gen, then fail on any diff; skipped when buf is not installed
 ```
 
-- **Committed generated files.** `runner/proto/*.pb.go` and `*_grpc.pb.go` are generated
+- **Committed generated files.** `runner/proto/` and `effector/proto/` `*.pb.go` and `*_grpc.pb.go` are generated
   and committed. They come from protoc-gen-go v1.36.11 and protoc-gen-go-grpc v1.3.0, both
   pinned in `buf.gen.yaml`. Any other version churns every generated file.
 - **Installing buf.** `buf` is not a Go tool dependency. Install it with
@@ -72,6 +72,9 @@ make check-proto           # proto-gen, then fail on any diff; skipped when buf 
   - `evidence_stream.go`: streaming evidence from plugin to agent;
   - `result.go`: the agent-side helper that converts evidence and posts it to the API;
   - `proto/`: the `.proto` definitions and generated code.
+- `effector/`: **the effector plugin contract**: the `Effector` interface plugins implement,
+  `Serve`, the go-plugin glue (dispense name `effector`, `runner.HandshakeConfig`), the
+  `EffectorHelper` client and server, and `proto/` with its generated code.
 - `policy-manager/`: Rego evaluation (`PolicyProcessor.GenerateResults`), built on
   `api/pkg/policyeval`.
 - `docs/`:

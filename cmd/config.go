@@ -418,6 +418,11 @@ func toRuntime(c agentconfig.Config, skip map[string]string) (*agentConfig, erro
 		if _, skipped := skip[name]; skipped {
 			continue
 		}
+		if p.IsEffector() {
+			// The effector runtime isn't wired in yet: never run an effector plugin as a
+			// collector.
+			return nil, fmt.Errorf("plugin %s: effector plugins are not supported by this agent yet", name)
+		}
 		rp := &agentPlugin{
 			ProtocolVersion: p.ProtocolVersion,
 			protocolSet:     p.ProtocolVersion != 0,

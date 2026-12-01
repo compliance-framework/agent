@@ -1,0 +1,199 @@
+// The contract between the agent and effector plugins. See the API's
+// docs/effectors/plugin-runtime.md and docs/effectors/effector-interface.md.
+//
+// Same rules as runner/proto: add fields and RPCs, never renumber, retype or
+// repurpose them, and commit the generated code with any change.
+syntax = "proto3";
+package ccf.effector.v1;
+
+option go_package = "github.com/compliance-framework/agent/effector/proto;proto";
+
+import "google/protobuf/struct.proto";
+
+// Implemented by effector plugins, called by the agent.
+service Effector {
+  // What the plugin can do. Called once at startup; also tells the agent this is an effector.
+  rpc Describe(DescribeRequest) returns (Manifest);
+
+  // Plugin config (credentials, connection). Validate and connect. Errors are
+  // InvalidArgument with a message.
+  rpc Configure(ConfigureRequest) returns (ConfigureResponse);
+
+  // Validate one action's config. Called at startup and on overlay apply, for every action.
+  rpc ValidateAction(ValidateActionRequest) returns (ValidateActionResponse);
+
+  // Make the provider reflect an active (or occurred) effect. Idempotent per generation.
+  rpc Apply(EffectRequest) returns (Result);
+
+  // Revert or resolve an inactive effect, following the action's on_clear. Idempotent.
+  rpc Clear(EffectRequest) returns (Result);
+
+  // Converge on all of this plugin's effects.
+  rpc Reconcile(ReconcileRequest) returns (ReconcileResponse);
+
+  // An inbound provider webhook routed by the agent (/ext/{plugin}/{route}). Optional.
+  rpc HandleExternal(ExternalRequest) returns (ExternalResponse);
+
+  // List identities of a scheme, for published targets. Optional.
+  rpc ListTargets(ListTargetsRequest) returns (stream ListedTarget);
+}
+
+// Served by the agent to effector plugins through the go-plugin broker
+// (ConfigureRequest.helper_broker_id). Effector plugins never get ApiHelper.
+service EffectorHelper {
+  // Effects held in the agent's memory for this plugin's actions.
+  rpc ListEffects(ListEffectsRequest) returns (ListEffectsResponse);
+  // Status, links and refs for one generation of an effect, forwarded to the API.
+  rpc ReportStatus(ReportStatusRequest) returns (ReportStatusResponse);
+  rpc Observe(ObserveRequest) returns (ObserveResponse);
+  // Proxies the API's context route.
+  rpc GetContext(GetContextRequest) returns (GetContextResponse);
+}
+
+message DescribeRequest {}
+
+message Manifest {
+  string name = 1;
+  string version = 2;
+  repeated Capability capabilities = 3;
+  bytes plugin_config_schema = 4;      // JSON Schema, for docs and `validate`
+  repeated string external_routes = 5; // e.g. "github" -> /ext/github-checks/github
+}
+
+message Capability {
+  string effect = 1;                   // plugin-declared label, e.g. notify, block, remediate-apply
+  string default_on_clear = 2;         // revert | resolve | none
+  repeated string rule_kinds = 3;      // state | event
+  repeated TargetScheme target_schemes = 4;
+  bytes action_config_schema = 5;      // JSON Schema, for docs and `validate`
+  bool supports_exceptions = 6;
+  repeated ObservationType observations = 7;
+  // JSON Schema (the subset in the API's pkg/effector/params) for the rule action's params.
+  // Empty: the capability takes no parameters. Name parameters in lowercase snake_case: the
+  // agent reads operator defaults from its config file, which lowercases keys.
+  bytes params_schema = 8;
+}
+
+message TargetScheme {
+  string name = 1;          // e.g. github-repo, slack-channel
+  string value_pattern = 2; // RE2 regular expression the value must match
+  string description = 3;
+  string example = 4;
+  bool supports_listing = 5;
+}
+
+message ObservationType {
+  string type = 1;          // plugin's own label
+  string kind = 2;          // exception-request | dismissed | notice
+}
+
+message ListedTarget {
+  string value = 1;
+  string label = 2;
+}
+
+message ConfigureRequest {
+  google.protobuf.Struct config = 1;     // plugins.<p>.config, placeholders resolved
+  uint32 helper_broker_id = 2;           // go-plugin broker ID of EffectorHelper
+}
+
+message ConfigureResponse {}
+
+message ValidateActionRequest {
+  string action = 1;
+  string effect = 2;
+  google.protobuf.Struct config = 3;     // plugins.<p>.actions.<a>.config
+}
+
+message ValidateActionResponse {
+  repeated string errors = 1;            // empty means valid
+}
+
+message EffectRequest {
+  string action = 1;                     // the effector action
+  google.protobuf.Struct action_config = 2;
+  bytes effect_document = 3;             // the effect document from the API, as JSON
+  string on_clear = 4;                   // the action's on_clear (revert | resolve | none), or the capability's default_on_clear
+  // The effective parameters: the schema's defaults, the operator's params.defaults, the
+  // rule's params, then the operator's locked fields. Empty when the action takes none.
+  google.protobuf.Struct params = 5;
+}
+
+message Result {
+  string status = 1;                     // in-progress | waiting | applied | failed | dismissed
+  string message = 2;
+  repeated Link links = 3;
+  google.protobuf.Struct refs = 4;
+}
+
+message Link {
+  string rel = 1;
+  string href = 2;
+  string title = 3;
+}
+
+message ReconcileRequest {
+  repeated EffectRequest effects = 1;    // every effect this plugin's actions hold
+}
+
+message ReconcileResponse {
+  repeated ReconcileOutcome outcomes = 1;
+}
+
+message ReconcileOutcome {
+  string effect_id = 1;
+  Result result = 2;                     // only for effects whose state the plugin changed
+}
+
+message ExternalRequest {
+  string route = 1;                      // declared in Manifest.external_routes
+  map<string, string> headers = 2;
+  bytes body = 3;
+}
+
+message ExternalResponse {
+  int32 http_status = 1;
+  bytes body = 2;
+}
+
+message ListTargetsRequest {
+  string scheme = 1;
+}
+
+message ListEffectsRequest {
+  string action = 1;                     // optional filter
+  string target = 2;                     // optional filter (identity)
+}
+
+message ListEffectsResponse {
+  repeated EffectRequest effects = 1;
+}
+
+message ReportStatusRequest {
+  string effect_id = 1;
+  uint64 generation = 2;
+  Result result = 3;
+}
+
+message ReportStatusResponse {}
+
+message ObserveRequest {
+  string effect_id = 1;
+  uint64 generation = 2;
+  string type = 3;
+  string ref = 4;
+  string summary = 5;
+  google.protobuf.Struct data = 6;
+}
+
+message ObserveResponse {}
+
+message GetContextRequest {
+  string effect_id = 1;
+  string page_token = 2;
+}
+
+message GetContextResponse {
+  bytes context = 1;                     // the API's context response, as JSON
+  string next_page_token = 2;
+}
