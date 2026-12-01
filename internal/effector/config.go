@@ -64,6 +64,7 @@ type ActionSpec struct {
 	OnStale        string   // resolved: action, plugin, defaults, keep
 	PublishTargets bool
 	Config         map[string]any
+	Params         *agentconfig.ActionParams // the operator's params (nil: none)
 
 	matcher *targets.Matcher
 }
@@ -151,6 +152,7 @@ func BuildConfig(block *agentconfig.Effector, plugins map[string]*agentconfig.Pl
 				OnStale:        firstNonEmpty(a.OnStale, p.OnStale, block.Defaults.OnStale, agentconfig.DefaultOnStale),
 				PublishTargets: a.PublishTargets,
 				Config:         maps.Clone(a.Config),
+				Params:         actionParams(a.Params),
 				matcher:        m,
 			}
 		}
