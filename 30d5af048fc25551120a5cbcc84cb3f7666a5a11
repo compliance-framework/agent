@@ -1,0 +1,2 @@
+lisa-selfreview:
+- pass 1 (strict): approve, no findings (watcher exits on Stop; restart's ctx-cancel goroutine ends with launch; a hung Ping goroutine ends when the process is killed for the restart, as documented).
