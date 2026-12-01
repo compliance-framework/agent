@@ -1,0 +1,256 @@
+package effector
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	sdktypes "github.com/compliance-framework/api/sdk/types"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// testSigner signs deliveries like the API: Standard Webhooks v1a, Ed25519 over
+// "{webhook-id}.{webhook-timestamp}.{body}".
+type testSigner struct {
+	priv ed25519.PrivateKey
+	pub  ed25519.PublicKey
+}
+
+func newTestSigner(t *testing.T) *testSigner {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	return &testSigner{priv: priv, pub: pub}
+}
+
+func (s *testSigner) key(kid string) sdktypes.DeliveryKey {
+	return sdktypes.DeliveryKey{Kid: kid, Alg: "Ed25519", PublicKey: base64.StdEncoding.EncodeToString(s.pub), Status: sdktypes.DeliveryKeyCurrent}
+}
+
+func (s *testSigner) sign(id string, ts int64, body []byte) string {
+	msg := fmt.Sprintf("%s.%d.%s", id, ts, body)
+	return "v1a," + base64.StdEncoding.EncodeToString(ed25519.Sign(s.priv, []byte(msg)))
+}
+
+func (s *testSigner) request(t *testing.T, url, id string, ts int64, body any) *http.Request {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodPost, url+"/v1/webhook", bytes.NewReader(raw))
+	require.NoError(t, err)
+	req.Header.Set(HeaderWebhookID, id)
+	req.Header.Set(HeaderWebhookTimestamp, strconv.FormatInt(ts, 10))
+	req.Header.Set(HeaderWebhookSignature, s.sign(id, ts, raw))
+	req.Header.Set(sdktypes.EffectorProtocolHeader, "1")
+	req.Header.Set("Content-Type", "application/json")
+	return req
+}
+
+// effectDoc returns an effect of notify-platform, as the API sends it.
+func effectDoc(id string, gen int64, transition, state, target string) *Entry {
+	raw, _ := json.Marshal(map[string]any{
+		"id":         id,
+		"generation": gen,
+		"transition": transition,
+		"state":      state,
+		"rule":       map[string]any{"id": "r1", "name": "Rule", "kind": "state"},
+		"action":     map[string]any{"rule-action-id": "ra1", "effector-action": "notify-platform", "effect": "notify"},
+		"target":     map[string]any{"identity": target},
+		"trigger":    map[string]any{"source": "evidence", "subjects": []any{}},
+		"exceptions": []any{},
+	})
+	e, err := ParseEntry(raw)
+	if err != nil {
+		panic(err)
+	}
+	return e
+}
+
+// fakeDeliveries answers every delivery with the outcome set for its effect ID (202 by
+// default) and records the accepted ones.
+type fakeDeliveries struct {
+	mu       sync.Mutex
+	outcomes map[string]DeliveryOutcome
+	accepted []string // "id:generation"
+	ready    atomic.Bool
+}
+
+func (d *fakeDeliveries) Accept(e *Entry) DeliveryOutcome {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if out, ok := d.outcomes[e.ID()]; ok {
+		return out
+	}
+	d.accepted = append(d.accepted, fmt.Sprintf("%s:%d", e.ID(), e.Generation()))
+	return DeliveryOutcome{Status: http.StatusAccepted}
+}
+
+func (d *fakeDeliveries) Ready() bool { return d.ready.Load() }
+
+func (d *fakeDeliveries) Accepted() []string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]string(nil), d.accepted...)
+}
+
+func TestVerifier_Vectors(t *testing.T) {
+	s := newTestSigner(t)
+	other := newTestSigner(t)
+	now := time.Unix(1764500000, 0)
+	v := &Verifier{Now: func() time.Time { return now }}
+	body := []byte(`{"type":"effector.verify","challenge":"q8Xc"}`)
+	assert.ErrorIs(t, v.Verify("dlv_1", "1764500000", body, s.sign("dlv_1", 1764500000, body)), ErrNoKeys)
+	assert.Error(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1"), {Kid: "bad", Alg: "RSA", PublicKey: "x"}}), "bad key reported")
+	assert.True(t, v.HasKeys(), "the valid key is installed")
+
+	cases := []struct {
+		name, id, ts, sig string
+		body              []byte
+		ok                bool
+	}{
+		{"valid", "dlv_1", "1764500000", s.sign("dlv_1", 1764500000, body), body, true},
+		{"several signatures, one valid", "dlv_1", "1764500000", "v1,abc= " + other.sign("dlv_1", 1764500000, body) + " " + s.sign("dlv_1", 1764500000, body), body, true},
+		{"other key", "dlv_1", "1764500000", other.sign("dlv_1", 1764500000, body), body, false},
+		{"tampered body", "dlv_1", "1764500000", s.sign("dlv_1", 1764500000, body), []byte(`{"type":"x"}`), false},
+		{"wrong id", "dlv_2", "1764500000", s.sign("dlv_1", 1764500000, body), body, false},
+		{"4m59s old", "dlv_1", "1764499701", s.sign("dlv_1", 1764499701, body), body, true},
+		{"6m old", "dlv_1", "1764499640", s.sign("dlv_1", 1764499640, body), body, false},
+		{"6m ahead", "dlv_1", "1764500360", s.sign("dlv_1", 1764500360, body), body, false},
+		{"missing signature", "dlv_1", "1764500000", "", body, false},
+	}
+	for _, tc := range cases {
+		err := v.Verify(tc.id, tc.ts, tc.body, tc.sig)
+		assert.Equal(t, tc.ok, err == nil, "%s: err = %v", tc.name, err)
+	}
+	// Rotation: a heartbeat with current and next keys accepts both.
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1"), other.key("k2")}))
+	assert.NoError(t, v.Verify("dlv_3", "1764500000", body, other.sign("dlv_3", 1764500000, body)))
+	// An empty key list keeps the current keys.
+	require.NoError(t, v.SetKeys(nil))
+	assert.NoError(t, v.Verify("dlv_3", "1764500000", body, s.sign("dlv_3", 1764500000, body)))
+	// webhook-id memory expires after the TTL.
+	v.Remember("dlv_1")
+	assert.True(t, v.Seen("dlv_1"))
+	now = now.Add(11 * time.Minute)
+	assert.False(t, v.Seen("dlv_1"), "remembered past the TTL")
+}
+
+func TestReceiver_Responses(t *testing.T) {
+	d := &fakeDeliveries{outcomes: map[string]DeliveryOutcome{
+		"stale":   {http.StatusConflict, "older-generation"},
+		"gone":    {http.StatusGone, "unknown-action"},
+		"blocked": {http.StatusForbidden, "target-not-allowed"},
+	}}
+	v := &Verifier{}
+	srv := httptest.NewServer((&Receiver{Deliveries: d, Verifier: v}).Handler())
+	defer srv.Close()
+	s := newTestSigner(t)
+	now := time.Now().Unix()
+
+	do := func(req *http.Request) (int, string) {
+		t.Helper()
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		assert.Equal(t, "1", resp.Header.Get(sdktypes.EffectorProtocolHeader))
+		return resp.StatusCode, string(b)
+	}
+	effect := func(id string, gen int64) map[string]any {
+		var doc map[string]any
+		_ = json.Unmarshal(effectDoc(id, gen, "activated", "active", "slack-channel:#platform-a").Doc, &doc)
+		return map[string]any{"type": "effect.apply", "effect": doc}
+	}
+
+	// Before registration there are no keys: 503 so the API retries.
+	code, _ := do(s.request(t, srv.URL, "d0", now, effect("e1", 1)))
+	assert.Equal(t, http.StatusServiceUnavailable, code)
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+
+	// effector.verify is answered with the challenge, also when repeated.
+	for range 2 {
+		code, body := do(s.request(t, srv.URL, "v1", now, map[string]any{"type": "effector.verify", "agent-id": "a1", "challenge": "q8Xc"}))
+		assert.Equal(t, http.StatusOK, code)
+		assert.Contains(t, body, `"challenge":"q8Xc"`)
+	}
+
+	badProtocol := s.request(t, srv.URL, "d1", now, effect("e1", 1))
+	badProtocol.Header.Set(sdktypes.EffectorProtocolHeader, "2")
+	forged := s.request(t, srv.URL, "d9", now, effect("e5", 1))
+	forged.Header.Set(HeaderWebhookSignature, newTestSigner(t).sign("d9", now, []byte("{}")))
+	steps := []struct {
+		name string
+		req  *http.Request
+		want int
+	}{
+		{"apply", s.request(t, srv.URL, "d2", now, effect("e1", 2)), http.StatusAccepted},
+		{"repeated webhook-id", s.request(t, srv.URL, "d2", now, effect("e1", 2)), http.StatusOK},
+		{"same effect, new id", s.request(t, srv.URL, "d3", now, effect("e1", 2)), http.StatusAccepted},
+		{"runtime: older generation", s.request(t, srv.URL, "d4", now, effect("stale", 1)), http.StatusConflict},
+		{"runtime: unknown action", s.request(t, srv.URL, "d5", now, effect("gone", 1)), http.StatusGone},
+		{"runtime: target outside the allowlist", s.request(t, srv.URL, "d6", now, effect("blocked", 1)), http.StatusForbidden},
+		{"unknown event", s.request(t, srv.URL, "d7", now, map[string]any{"type": "effect.explode"}), http.StatusUnprocessableEntity},
+		{"no effect", s.request(t, srv.URL, "d8", now, map[string]any{"type": "effect.apply"}), http.StatusBadRequest},
+		{"stale timestamp", s.request(t, srv.URL, "d10", now-600, effect("e3", 1)), http.StatusUnauthorized},
+		{"unsupported protocol", badProtocol, http.StatusBadRequest},
+		{"forged signature", forged, http.StatusUnauthorized},
+	}
+	for _, st := range steps {
+		code, body := do(st.req)
+		assert.Equal(t, st.want, code, "%s: %s", st.name, body)
+	}
+	assert.Equal(t, []string{"e1:2", "e1:2"}, d.Accepted(), "the repeated webhook-id is not handed over again")
+
+	// A rejected delivery's webhook-id is not remembered: the API's retry is checked again.
+	d.mu.Lock()
+	delete(d.outcomes, "stale")
+	d.mu.Unlock()
+	code, _ = do(s.request(t, srv.URL, "d4", now, effect("stale", 1)))
+	assert.Equal(t, http.StatusAccepted, code)
+
+	tooLarge, err := http.NewRequest(http.MethodPost, srv.URL+"/v1/webhook", strings.NewReader(strings.Repeat("x", MaxWebhookBytes+1)))
+	require.NoError(t, err)
+	code, _ = do(tooLarge)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, code)
+
+	for _, ready := range []bool{false, true} {
+		d.ready.Store(ready)
+		resp, err := http.Get(srv.URL + "/readyz")
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, map[bool]int{false: 503, true: 200}[ready], resp.StatusCode)
+	}
+	resp, err := http.Get(srv.URL + "/healthz")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+}
+
+func TestReceiver_StartAndShutdown(t *testing.T) {
+	rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: &Verifier{}}
+	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+	resp, err := http.Get("http://" + rc.Addr().String() + "/healthz")
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	rc.Shutdown(t.Context())
+	if resp, err = http.Get("http://" + rc.Addr().String() + "/healthz"); err == nil {
+		_ = resp.Body.Close()
+	}
+	assert.Error(t, err, "stopped")
+
+	err = (&Receiver{Deliveries: &fakeDeliveries{}, Verifier: &Verifier{}}).Start(&Config{Listen: "127.0.0.1:0", TLSCert: "/nope.crt", TLSKey: "/nope.key"})
+	assert.Error(t, err, "a missing certificate fails the start")
+}
