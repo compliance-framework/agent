@@ -1,0 +1,4 @@
+lisa-design:
+- PoC follow-up 6: the operator's params come from agentconfig.Action.Params (api #600); the PoC's config._params carrier is gone, so plugins' action config never contains a reserved key and overlays address plugins.<p>.actions.<a>.params directly (classified by the api's agentconfig).
+- PoC follow-up 7: parameter names are kept exactly as read (viper lowercases file keys); the plugin contract requires lowercase snake_case names instead of the agent preserving case.
+- A rule setting a locked field is not an error: the operator's value wins silently. Invalid rule params are a failed result with the field errors and no retry: the same params fail the same way until the rule changes (a new generation).
