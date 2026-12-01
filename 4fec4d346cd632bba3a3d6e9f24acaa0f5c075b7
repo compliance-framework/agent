@@ -6,3 +6,6 @@ lisa-design:
 lisa-selfreview:
 - pass 1 (strict): GO-RES-001 should-fix: Supervisor.Start overwrote an already-running plugin's entry, leaking its process. Fixed: Start refuses a name that is already running (test in TestSupervisor_StartInitializesAndStop).
 - pass 2 (lenient): approve, no findings.
+
+lisa-addressed:
+- Supervisor.Start refuses a plugin that is already running (was: overwrote and leaked the old process).
