@@ -2,3 +2,6 @@ lisa-design:
 - Results go straight to the Reporter from the queue worker in this PR, once, errors logged; the next PR (status report outbox) decouples reporting from the plugin calls (per-effect order, coalescing, retries until the API accepts) and drops effects the API no longer holds. Kept separate for size.
 - A call for a plugin that is restarting is dropped from the queue (not retried): the reconcile PR replays every held effect after a restart.
 - Queue calls hold the plugin's gate for reading so Reconcile (reconcile PR) can take it for writing and never overlap Apply/Clear.
+
+lisa-selfreview:
+- pass 1 (strict): approve; known intermediate limits recorded as design notes (direct reporting, no replay before the reconcile PR).
