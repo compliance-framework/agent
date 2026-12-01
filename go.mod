@@ -5,7 +5,7 @@ go 1.26.1
 toolchain go1.27.4
 
 require (
-	github.com/compliance-framework/api v0.22.5
+	github.com/compliance-framework/api v0.23.0-rc1
 	github.com/compliance-framework/gooci v0.0.11
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/defenseunicorns/go-oscal v0.7.2
@@ -102,8 +102,3 @@ require (
 	golang.org/x/text v0.44.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20260819154853-08b0e4226688 // indirect
 )
-
-// TEMPORARY (effectors stack): build against a sibling checkout of compliance-framework/api at
-// ../api, which carries the unreleased pkg/agentconfig effector fields, pkg/effector/* and the
-// sdk effector client. The last PR of this stack removes it and requires api v0.23.0-rc1.
-replace github.com/compliance-framework/api => ../api
