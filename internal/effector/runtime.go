@@ -1,0 +1,296 @@
+package effector
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"net/http"
+	"regexp"
+	"slices"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/compliance-framework/api/pkg/effector/targets"
+	"github.com/hashicorp/go-hclog"
+)
+
+// Options configure a Runtime.
+type Options struct {
+	Logger   hclog.Logger
+	Launcher Launcher
+
+	// Test seams (zero: defaults).
+	RestartBase, RestartMax time.Duration
+	CheckInterval           time.Duration
+	PingTimeout             time.Duration
+	// SkipListenerForTests runs without the HTTP listener.
+	SkipListenerForTests bool
+}
+
+// pluginRT is the runtime state of one plugin.
+type pluginRT struct {
+	spec atomic.Pointer[PluginSpec]
+}
+
+// Runtime runs effector plugins: supervised processes, the listener and the in-memory
+// effects.
+type Runtime struct {
+	opts     Options
+	logger   hclog.Logger
+	store    *Store
+	sup      *Supervisor
+	verifier *Verifier
+	receiver *Receiver
+
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// mu serializes Apply and Shutdown. Background goroutines never take it (Shutdown
+	// waits for them while holding it).
+	mu       sync.Mutex
+	cfg      atomic.Pointer[Config]
+	registry atomic.Pointer[Registry]
+	plugins  map[string]*pluginRT
+	pmu      sync.RWMutex // guards plugins
+	started  atomic.Bool
+
+	ready    atomic.Bool
+	closing  atomic.Bool
+	patterns sync.Map // value_pattern -> *regexp.Regexp (nil when it doesn't compile)
+	bg       sync.WaitGroup
+}
+
+var _ Deliveries = (*Runtime)(nil)
+
+// New returns a Runtime. Call Apply to start it.
+func New(opts Options) *Runtime {
+	if opts.Logger == nil {
+		opts.Logger = hclog.NewNullLogger()
+	}
+	if opts.Launcher == nil {
+		opts.Launcher = GoPluginLauncher{}
+	}
+	r := &Runtime{
+		opts:     opts,
+		logger:   opts.Logger,
+		store:    NewStore(),
+		plugins:  map[string]*pluginRT{},
+		verifier: &Verifier{},
+	}
+	r.sup = &Supervisor{
+		Launcher:      opts.Launcher,
+		Logger:        opts.Logger,
+		RestartBase:   opts.RestartBase,
+		RestartMax:    opts.RestartMax,
+		CheckInterval: opts.CheckInterval,
+		PingTimeout:   opts.PingTimeout,
+	}
+	r.registry.Store(NewRegistry(nil))
+	return r
+}
+
+// Store returns the in-memory effects.
+func (r *Runtime) Store() *Store { return r.store }
+
+// Verifier returns the delivery signature verifier.
+func (r *Runtime) Verifier() *Verifier { return r.verifier }
+
+// ListenAddr returns the listener's bound address, or "".
+func (r *Runtime) ListenAddr() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.receiver == nil || r.receiver.Addr() == nil {
+		return ""
+	}
+	return r.receiver.Addr().String()
+}
+
+// Handler returns the listener's HTTP handler (for tests and embedding).
+func (r *Runtime) Handler() http.Handler {
+	return (&Receiver{Deliveries: r, Verifier: r.verifier, Logger: r.logger}).Handler()
+}
+
+// Ready reports whether startup completed.
+func (r *Runtime) Ready() bool { return r.ready.Load() && !r.closing.Load() }
+
+// Running reports whether the runtime has been started and not shut down.
+func (r *Runtime) Running() bool { return r.started.Load() }
+
+func (r *Runtime) plugin(name string) *pluginRT {
+	r.pmu.RLock()
+	defer r.pmu.RUnlock()
+	return r.plugins[name]
+}
+
+// Apply starts the runtime with cfg. An error leaves nothing running.
+func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.started.Load() {
+		return fmt.Errorf("effector runtime: configuration changes are not supported yet")
+	}
+	r.ctx, r.cancel = context.WithCancel(context.Background())
+	r.closing.Store(false)
+	for _, name := range sortedKeys(cfg.Plugins) {
+		if err := r.startPlugin(ctx, cfg.Plugins[name]); err != nil {
+			r.stopAllLocked()
+			r.cancel()
+			return err
+		}
+	}
+	r.cfg.Store(cfg)
+	r.registry.Store(NewRegistry(cfg))
+	if err := r.startServices(cfg); err != nil {
+		r.stopAllLocked()
+		r.cancel()
+		return err
+	}
+	r.started.Store(true)
+	r.bg.Add(1)
+	go func() {
+		defer r.bg.Done()
+		r.bootstrap(r.ctx)
+	}()
+	return nil
+}
+
+// startPlugin starts spec's process.
+func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec) error {
+	rt := &pluginRT{}
+	rt.spec.Store(spec)
+	if err := r.sup.Start(ctx, spec); err != nil {
+		return err
+	}
+	r.pmu.Lock()
+	r.plugins[spec.Name] = rt
+	r.pmu.Unlock()
+	return nil
+}
+
+// stopPlugin stops a plugin.
+func (r *Runtime) stopPlugin(name string) {
+	r.sup.Stop(name)
+	r.pmu.Lock()
+	delete(r.plugins, name)
+	r.pmu.Unlock()
+}
+
+func (r *Runtime) stopAllLocked() {
+	r.pmu.RLock()
+	names := slices.Sorted(maps.Keys(r.plugins))
+	r.pmu.RUnlock()
+	for _, name := range names {
+		r.stopPlugin(name)
+	}
+}
+
+// Shutdown stops accepting deliveries (503, /readyz fails), then stops the plugins and the
+// listener.
+func (r *Runtime) Shutdown(ctx context.Context) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.started.Load() {
+		return
+	}
+	r.closing.Store(true)
+	r.ready.Store(false)
+	r.stopAllLocked()
+	r.stopServices(ctx)
+	r.cancel()
+	r.bg.Wait()
+	r.started.Store(false)
+	r.cfg.Store(nil)
+	r.registry.Store(NewRegistry(nil))
+}
+
+// bootstrap runs the startup steps after the plugins are up, then reports ready.
+func (r *Runtime) bootstrap(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	r.ready.Store(true)
+	r.logger.Info("Effector runtime ready")
+}
+
+// pluginOf returns the action and the plugin that owns it, via the registry.
+func (r *Runtime) pluginOf(action string) (*ActionSpec, *pluginRT, bool) {
+	a, ok := r.registry.Load().Action(action)
+	if !ok {
+		return nil, nil, false
+	}
+	rt := r.plugin(a.Plugin)
+	return a, rt, rt != nil
+}
+
+// Accept checks a delivered effect against the registry (410), the action's targets (403),
+// the plugin's availability (503) and the held generation (409), then stores it (202). A
+// duplicate of the held generation is answered 202.
+func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
+	if r.closing.Load() {
+		return DeliveryOutcome{http.StatusServiceUnavailable, "shutting-down"}
+	}
+	a, _, ok := r.pluginOf(e.Action())
+	if !ok {
+		return DeliveryOutcome{http.StatusGone, "unknown-action"}
+	}
+	if !a.Allows(e.Effect.Target.Identity) {
+		return DeliveryOutcome{http.StatusForbidden, "target-not-allowed"}
+	}
+	if !r.targetValueValid(a, e.Effect.Target.Identity) {
+		return DeliveryOutcome{http.StatusForbidden, "target-value-invalid"}
+	}
+	if !r.sup.Ready(a.Plugin) {
+		return DeliveryOutcome{http.StatusServiceUnavailable, "plugin-unavailable"}
+	}
+	if r.store.Offer(e) == OfferStale {
+		return DeliveryOutcome{http.StatusConflict, "older-generation"}
+	}
+	return DeliveryOutcome{Status: http.StatusAccepted}
+}
+
+// targetValueValid checks the target's value against the value_pattern of its scheme in the
+// plugin's manifest. Without a manifest (never described) it can't check and allows it; a
+// scheme the capability doesn't declare, or a pattern that doesn't compile, rejects it.
+func (r *Runtime) targetValueValid(a *ActionSpec, identity string) bool {
+	manifest := r.sup.Manifest(a.Plugin)
+	if manifest == nil {
+		return true
+	}
+	id, err := targets.ParseIdentity(identity)
+	if err != nil {
+		return false
+	}
+	for _, ts := range CapabilityFor(manifest, a.Effect).GetTargetSchemes() {
+		if ts.GetName() != id.Scheme {
+			continue
+		}
+		if ts.GetValuePattern() == "" {
+			return true
+		}
+		re := r.pattern(ts.GetValuePattern())
+		return re != nil && re.MatchString(id.Value)
+	}
+	return false
+}
+
+func (r *Runtime) pattern(p string) *regexp.Regexp {
+	if v, ok := r.patterns.Load(p); ok {
+		return v.(*regexp.Regexp)
+	}
+	re, err := regexp.Compile(p)
+	if err != nil {
+		re = nil
+	}
+	r.patterns.Store(p, re)
+	return re
+}
+
+// String describes the runtime for logs.
+func (r *Runtime) String() string {
+	cfg := r.cfg.Load()
+	if cfg == nil {
+		return "effector runtime (stopped)"
+	}
+	return fmt.Sprintf("effector runtime (%d plugins)", len(cfg.Plugins))
+}
