@@ -3,3 +3,6 @@ lisa-design:
 - The runtime outlives configuration reloads: each daemon (re)start applies the new config to it (only changed plugins are touched); it stops only on process exit.
 - Effector plugins are excluded from agentConfigurationHash, so collector evidence labels don't change when effectors are added.
 - validate starts plugins with a helper that holds no effects and never contacts the API.
+
+lisa-selfreview:
+- pass 1 (strict): CORE-TEST-001: no test proved a collector-only config starts no effector runtime; added TestApplyEffectors_CollectorOnlyStartsNothing. Docs updated for follow-ups 6/7 (params at plugins.<p>.actions.<a>.params, lowercase snake_case names). Approve.
