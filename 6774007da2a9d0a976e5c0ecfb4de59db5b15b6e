@@ -1,0 +1,4 @@
+lisa-design:
+- Split from the plan's PR 5 (delivery queue) for size: reporting is decoupled from plugin calls by a per-effect outbox. The API remains the only durable store; an unsent report is lost on agent restart, and the startup fetch then re-applies what's behind.
+- A report for a generation older than the held one is dropped (the newer generation's result supersedes it); the API's 409 and 404 mean the same and are never retried.
+- Effects dropped after a final status remember their generation for 25h (the API retries deliveries for up to 24h), so a late redelivery is 409 rather than applied twice; a fetch racing the drop doesn't bring them back.
