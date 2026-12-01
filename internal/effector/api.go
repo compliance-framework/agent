@@ -124,7 +124,9 @@ func (r *Runtime) Registration() sdktypes.EffectorRegistration {
 		manifest := r.sup.Manifest(name)
 		reg.Plugins = append(reg.Plugins, sdktypes.EffectorPlugin{Name: name, Version: manifest.GetVersion(), Digest: spec.Digest})
 		for _, a := range sortedActions(spec.Actions) {
-			reg.Actions = append(reg.Actions, registrationAction(a, CapabilityFor(manifest, a.Effect)))
+			ra := registrationAction(a, CapabilityFor(manifest, a.Effect))
+			ra.Params = registrationParams(a, paramsSchema(manifest, a.Effect))
+			reg.Actions = append(reg.Actions, ra)
 		}
 	}
 	return reg

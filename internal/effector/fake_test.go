@@ -24,6 +24,15 @@ type fakePlugin struct {
 	apply    func(ctx context.Context, e map[string]any) (*proto.Result, error)
 	validate []string
 	onClears []string // EffectRequest.on_clear of each Apply/Clear
+	// paramsSchema is the notify capability's params_schema.
+	paramsSchema []byte
+	params       []map[string]any // EffectRequest.params of each Apply/Clear (nil when unset)
+}
+
+func (p *fakePlugin) Params() []map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]map[string]any(nil), p.params...)
 }
 
 func (p *fakePlugin) OnClears() []string {
@@ -51,6 +60,7 @@ func (p *fakePlugin) Describe(context.Context) (*proto.Manifest, error) {
 		DefaultOnClear: "resolve",
 		RuleKinds:      []string{"state", "event"},
 		TargetSchemes:  []*proto.TargetScheme{{Name: "slack-channel", ValuePattern: "^#[a-z0-9_-]+$"}},
+		ParamsSchema:   p.paramsSchema,
 	}}}, nil
 }
 
@@ -75,6 +85,11 @@ func (p *fakePlugin) call(ctx context.Context, method string, req *proto.EffectR
 	p.record(fmt.Sprintf("%s:%v:%v", method, doc["id"], doc["generation"]))
 	p.mu.Lock()
 	p.onClears = append(p.onClears, req.GetOnClear())
+	var params map[string]any
+	if req.GetParams() != nil {
+		params = req.GetParams().AsMap()
+	}
+	p.params = append(p.params, params)
 	apply := p.apply
 	p.mu.Unlock()
 	if apply != nil {
