@@ -1,0 +1,200 @@
+package effector
+
+import (
+	"context"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// TestRuntime_StartupAndReconcileOutcomes: startup ends with a Reconcile of every held
+// effect, and the outcomes a plugin returns are reported.
+func TestRuntime_StartupAndReconcileOutcomes(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	f.effects = []map[string]any{apiEffect("e1", 1, 1, "activated", "active"), apiEffect("e2", 2, 1, "updated", "active")}
+	p := &fakePlugin{}
+	rep := &recordingReporter{}
+	r, _ := newAPIRuntime(t, p, f, Options{Reporter: rep, SkipListenerForTests: true})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+	calls := p.Calls()
+	assert.Equal(t, "Reconcile:2", calls[len(calls)-1], "calls = %v", calls)
+
+	p.mu.Lock()
+	p.reconcile = func(*proto.ReconcileRequest) *proto.ReconcileResponse {
+		return &proto.ReconcileResponse{Outcomes: []*proto.ReconcileOutcome{
+			{EffectId: "e1", Result: &proto.Result{Status: ef.StatusDismissed, Message: "closed by hand"}},
+			{EffectId: "unknown", Result: &proto.Result{Status: ef.StatusApplied}},
+			{EffectId: "e2"}, // no result: nothing to report
+		}}
+	}
+	p.mu.Unlock()
+	r.Reconcile(t.Context(), "slack", true)
+	waitUntil(t, "outcome reported", func() bool { return countPrefix(rep.Reports(), "e1:1:dismissed:closed by hand") == 1 })
+	assert.Equal(t, 0, countPrefix(rep.Reports(), "unknown"))
+}
+
+// TestRuntime_RestartReplaysAndReconciles: after a crash, the plugin is restarted, every
+// held effect is replayed with its merged applied block, then the plugin is reconciled.
+func TestRuntime_RestartReplaysAndReconciles(t *testing.T) {
+	var mu sync.Mutex
+	var docs []map[string]any
+	p := &fakePlugin{apply: func(_ context.Context, doc map[string]any) (*proto.Result, error) {
+		mu.Lock()
+		docs = append(docs, doc)
+		mu.Unlock()
+		return &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"ts": "1.1"})}, nil
+	}}
+	rep := &recordingReporter{}
+	r, l := newTestRuntime(t, p, rep)
+	r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a"))
+	waitUntil(t, "first apply merged", func() bool { held, _ := r.Store().Get("e1"); return held.AppliedGeneration() == 1 })
+
+	l.lastProc().Kill() // crash
+	waitUntil(t, "replay", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 2 })
+	waitUntil(t, "reconcile after replay", func() bool { c := p.Calls(); return c[len(c)-1] == "Reconcile:1" })
+	assert.Equal(t, 2, l.Launches())
+	assert.Equal(t, 2, countPrefix(p.Calls(), "Configure"), "configured once per process")
+	mu.Lock()
+	replayed := docs[1]["applied"].(map[string]any)["refs"].(map[string]any)
+	mu.Unlock()
+	assert.Equal(t, "1.1", replayed["ts"], "the replay carries the refs the API accepted")
+}
+
+// TestRuntime_RestartFailureKeepsSupervising: when both the new and the previous
+// configuration fail to start, the plugin stays supervised and comes back (with its
+// previous configuration) once it can start, replaying its effects.
+func TestRuntime_RestartFailureKeepsSupervising(t *testing.T) {
+	p := &fakePlugin{}
+	r, l := newTestRuntime(t, p, &recordingReporter{})
+	r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a"))
+	waitUntil(t, "applied", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 1 })
+
+	block, plugins := testPluginConfig()
+	plugins["slack"].Config = map[string]string{"token": "rotated"}
+	next, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	l.FailNext(2)
+	require.Error(t, r.Apply(t.Context(), next), "a failed restart is reported")
+	waitUntil(t, "supervised back up", func() bool { return r.sup.Ready("slack") })
+	waitUntil(t, "replayed", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 2 })
+}
+
+func TestRuntime_ConfigChanges(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	f.effects = []map[string]any{apiEffect("e1", 1, 1, "activated", "active")}
+	p := &fakePlugin{}
+	r, _ := newAPIRuntime(t, p, f, Options{SkipListenerForTests: true})
+	l := r.opts.Launcher.(*fakeLauncher)
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+	registrations := func() int { f.mu.Lock(); defer f.mu.Unlock(); return f.registered }
+
+	// Unchanged: nothing happens.
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	assert.Equal(t, 1, l.Launches())
+	assert.Equal(t, 1, registrations())
+
+	// Timeouts and concurrency only: applied without touching the plugin.
+	tuned := testConfig(t)
+	tuned.Plugins["slack"].MaxConcurrency = 1
+	require.NoError(t, r.Apply(t.Context(), tuned))
+	assert.Equal(t, 1, l.Launches())
+	assert.Equal(t, 1, countPrefix(p.Calls(), "ValidateAction"))
+
+	// Actions only: ValidateAction again, no restart, registry narrowed, re-registered.
+	block, plugins := testPluginConfig()
+	act := plugins["slack"].Actions["notify-platform"]
+	act.Targets.Exclude = append(act.Targets.Exclude, "slack-channel:#platform-a")
+	plugins["slack"].Actions["notify-platform"] = act
+	narrowed, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Apply(t.Context(), narrowed))
+	assert.Equal(t, 1, l.Launches())
+	assert.Equal(t, 2, countPrefix(p.Calls(), "ValidateAction:notify-platform"))
+	assert.Equal(t, http.StatusForbidden, r.Accept(effectDoc("e2", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "re-registration", func() bool { return registrations() == 2 })
+	_, ok := r.Store().Get("e1")
+	assert.True(t, ok, "effects in memory are kept through a config change")
+
+	// Plugin config: drain and restart, Configure again, then reconcile.
+	plugins["slack"].Config = map[string]string{"token": "rotated"}
+	restarted, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Apply(t.Context(), restarted))
+	assert.Equal(t, 2, l.Launches())
+	assert.Equal(t, 2, countPrefix(p.Calls(), "Configure"))
+	waitUntil(t, "third registration and reconcile", func() bool {
+		c := p.Calls()
+		return registrations() == 3 && c[len(c)-1] == "Reconcile:1"
+	})
+
+	// Invalid new actions: rejected, the previous actions stay.
+	p.mu.Lock()
+	p.validate = []string{"bad template"}
+	p.mu.Unlock()
+	act.Config = map[string]any{"template": "broken"}
+	plugins["slack"].Actions["notify-platform"] = act
+	broken, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	assert.ErrorContains(t, r.Apply(t.Context(), broken), "bad template")
+	p.mu.Lock()
+	p.validate = nil
+	p.mu.Unlock()
+	assert.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e3", 1, "activated", "active", "slack-channel:#platform-b")).Status,
+		"the previous actions stay after a rejected change")
+
+	// Plugin removed: stopped, its actions are gone (410).
+	require.NoError(t, r.Apply(t.Context(), &Config{Listen: restarted.Listen, PublicURL: restarted.PublicURL, Version: "test", StaleAfter: restarted.StaleAfter, Plugins: map[string]*PluginSpec{}}))
+	assert.Equal(t, http.StatusGone, r.Accept(effectDoc("e4", 1, "activated", "active", "slack-channel:#platform-b")).Status)
+	assert.True(t, l.lastProc().Exited(), "the removed plugin is stopped")
+
+	// Plugin added back: started without a restart of the runtime.
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	assert.True(t, r.sup.Ready("slack"))
+	waitUntil(t, "registration", func() bool { return registrations() >= 5 })
+}
+
+// TestRuntime_ReconcileIntervalChange: the reconcile timer runs every reconcile_interval
+// and a changed interval resets it.
+func TestRuntime_ReconcileIntervalChange(t *testing.T) {
+	p := &fakePlugin{}
+	r := New(Options{Launcher: &fakeLauncher{plugin: p}, Reporter: &recordingReporter{}, SkipListenerForTests: true})
+	cfg := testConfig(t)
+	cfg.Plugins["slack"].ReconcileInterval = time.Hour
+	require.NoError(t, r.Apply(t.Context(), cfg))
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	waitUntil(t, "ready", r.Ready)
+	assert.Equal(t, 1, countPrefix(p.Calls(), "Reconcile"), "only the startup reconcile")
+
+	faster := testConfig(t)
+	faster.Plugins["slack"].ReconcileInterval = 20 * time.Millisecond
+	require.NoError(t, r.Apply(t.Context(), faster))
+	waitUntil(t, "timer reconciles", func() bool { return countPrefix(p.Calls(), "Reconcile") >= 3 })
+}
+
+// TestRuntime_InvalidRuleParamsAreNotReconciled: a held effect whose rule params don't
+// match the schema is left out of Reconcile.
+func TestRuntime_InvalidRuleParamsAreNotReconciled(t *testing.T) {
+	p := &fakePlugin{paramsSchema: []byte(testParamsSchema)}
+	r, _ := newTestRuntimeWith(t, p, &recordingReporter{}, paramsConfig(t, nil))
+	require.Equal(t, 202, r.Accept(withRuleParams(effectDoc("bad", 1, "activated", "active", "slack-channel:#platform-a"), map[string]any{"limit": 99})).Status)
+	require.Equal(t, 202, r.Accept(withRuleParams(effectDoc("good", 1, "activated", "active", "slack-channel:#platform-a"), map[string]any{"limit": 2})).Status)
+	var reconciled []*proto.EffectRequest
+	p.mu.Lock()
+	p.reconcile = func(req *proto.ReconcileRequest) *proto.ReconcileResponse {
+		reconciled = req.GetEffects()
+		return &proto.ReconcileResponse{}
+	}
+	p.mu.Unlock()
+	waitUntil(t, "applied", func() bool { return countPrefix(p.Calls(), "Apply:good") == 1 })
+	r.Reconcile(t.Context(), "slack", true)
+	require.Len(t, reconciled, 1)
+	assert.Equal(t, float64(2), reconciled[0].GetParams().AsMap()["limit"])
+}

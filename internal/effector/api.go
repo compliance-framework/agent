@@ -330,8 +330,8 @@ func (r *Runtime) HandleHeartbeat(resp *sdktypes.HeartbeatResponse) {
 	}
 }
 
-// Resync fetches every effect again in the background, replaces memory and queues what is
-// new and behind. Concurrent requests collapse into one.
+// Resync fetches every effect again in the background, replaces memory, queues what is new
+// and behind, then reconciles every plugin. Concurrent requests collapse into one.
 func (r *Runtime) Resync() {
 	if !r.Running() || !r.apiState.resyncing.CompareAndSwap(false, true) {
 		return
@@ -347,5 +347,7 @@ func (r *Runtime) Resync() {
 			return
 		}
 		r.enqueueBehind(changed)
+		r.waitIdle(r.ctx)
+		r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(r.ctx, name, true) })
 	}()
 }

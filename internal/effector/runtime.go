@@ -42,24 +42,39 @@ type Options struct {
 	InstanceID uuid.UUID
 
 	// Test seams (zero: defaults).
-	RetryBase, RetryMax     time.Duration
-	ReportRetryBase         time.Duration
-	ReportRetryMax          time.Duration
-	DrainTimeoutOverride    time.Duration
-	RestartBase, RestartMax time.Duration
-	CheckInterval           time.Duration
-	PingTimeout             time.Duration
-	BootstrapRetryBase      time.Duration
-	BootstrapRetryMax       time.Duration
+	RetryBase, RetryMax  time.Duration
+	ReportRetryBase      time.Duration
+	ReportRetryMax       time.Duration
+	DrainTimeoutOverride time.Duration
+	// ReconcileTimeoutOverride replaces every plugin's reconcile_timeout.
+	ReconcileTimeoutOverride time.Duration
+	DisableReconcileTimers   bool
+	RestartBase, RestartMax  time.Duration
+	CheckInterval            time.Duration
+	PingTimeout              time.Duration
+	BootstrapRetryBase       time.Duration
+	BootstrapRetryMax        time.Duration
 	// SkipListenerForTests runs without the HTTP listener.
 	SkipListenerForTests bool
 }
 
 // pluginRT is the runtime state of one plugin: its spec, call queue and reconcile gate.
 type pluginRT struct {
-	spec atomic.Pointer[PluginSpec]
-	gate *sync.RWMutex
-	q    *queue
+	spec        atomic.Pointer[PluginSpec]
+	gate        *sync.RWMutex
+	q           *queue
+	changing    atomic.Bool // a config change is draining or restarting it
+	stop        chan struct{}
+	specChanged chan struct{} // signalled by setSpec, so the reconcile timer re-reads its interval
+}
+
+// setSpec replaces the plugin's spec and tells the reconcile timer.
+func (rt *pluginRT) setSpec(spec *PluginSpec) {
+	rt.spec.Store(spec)
+	select {
+	case rt.specChanged <- struct{}{}:
+	default:
+	}
 }
 
 // Runtime runs effector plugins: supervised processes, the listener, the in-memory effects
@@ -118,6 +133,7 @@ func New(opts Options) *Runtime {
 		Launcher:      opts.Launcher,
 		Logger:        opts.Logger,
 		Helper:        r.helperFor,
+		OnRestart:     r.onRestart,
 		RestartBase:   opts.RestartBase,
 		RestartMax:    opts.RestartMax,
 		CheckInterval: opts.CheckInterval,
@@ -172,12 +188,13 @@ func (r *Runtime) plugin(name string) *pluginRT {
 	return r.plugins[name]
 }
 
-// Apply starts the runtime with cfg. An error leaves nothing running.
+// Apply starts the runtime with cfg, or applies a changed configuration to a running one.
+// An error at start leaves nothing running.
 func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.started.Load() {
-		return fmt.Errorf("effector runtime: configuration changes are not supported yet")
+		return r.update(ctx, cfg)
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.closing.Store(false)
@@ -208,7 +225,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 
 // startPlugin starts spec's process and its queue (paused when paused is true).
 func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec, paused bool) error {
-	rt := &pluginRT{gate: &sync.RWMutex{}}
+	rt := &pluginRT{gate: &sync.RWMutex{}, stop: make(chan struct{}), specChanged: make(chan struct{}, 1)}
 	rt.spec.Store(spec)
 	rt.q = newQueue(r.ctx, spec.MaxConcurrency, r.execFor(spec.Name), rt.gate)
 	if r.opts.RetryBase > 0 {
@@ -230,6 +247,9 @@ func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec, paused bool
 		rt.q.Stop()
 		return err
 	}
+	if !r.opts.DisableReconcileTimers {
+		go r.reconcileTimer(spec.Name, rt)
+	}
 	return nil
 }
 
@@ -239,6 +259,7 @@ func (r *Runtime) stopPlugin(ctx context.Context, name string) {
 	if rt == nil {
 		return
 	}
+	close(rt.stop)
 	rt.q.Pause()
 	dctx, cancel := context.WithTimeout(ctx, r.drainTimeout(rt.spec.Load()))
 	if !rt.q.Drain(dctx) {
@@ -297,13 +318,15 @@ func (r *Runtime) Shutdown(ctx context.Context) {
 }
 
 // bootstrap runs the startup steps after the plugins are up: register and fetch every
-// effect when an API is configured, apply or clear what's behind, then report ready.
+// effect when an API is configured, apply or clear what's behind, reconcile, then report
+// ready.
 func (r *Runtime) bootstrap(ctx context.Context) {
 	if !r.startupSync(ctx) {
 		return
 	}
 	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.Resume() })
 	r.waitIdle(ctx)
+	r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(ctx, name, true) })
 	if ctx.Err() != nil {
 		return
 	}
@@ -311,9 +334,23 @@ func (r *Runtime) bootstrap(ctx context.Context) {
 	r.logger.Info("Effector runtime ready")
 }
 
-// waitIdle waits until every plugin's queue has nothing queued or in flight.
+// waitIdle waits until every plugin's queue has nothing queued or in flight, then (for a
+// bounded time) until their status reports are sent.
 func (r *Runtime) waitIdle(ctx context.Context) {
 	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.WaitIdle(ctx) })
+	r.settleReports(ctx)
+}
+
+// settleReports waits, up to reportSettleTimeout, for queued status reports to be sent and
+// merged, so a following Reconcile sees the refs they carry.
+func (r *Runtime) settleReports(ctx context.Context) {
+	o := r.outbox.Load()
+	if o == nil {
+		return
+	}
+	sctx, cancel := context.WithTimeout(ctx, reportSettleTimeout)
+	defer cancel()
+	o.waitIdle(sctx)
 }
 
 func (r *Runtime) forEachPlugin(fn func(name string, rt *pluginRT)) {
@@ -354,7 +391,7 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	if !r.targetValueValid(a, e.Effect.Target.Identity) {
 		return DeliveryOutcome{http.StatusForbidden, "target-value-invalid"}
 	}
-	if !r.sup.Ready(a.Plugin) {
+	if !rt.changing.Load() && !r.sup.Ready(a.Plugin) {
 		return DeliveryOutcome{http.StatusServiceUnavailable, "plugin-unavailable"}
 	}
 	switch r.store.Offer(e) {

@@ -8,6 +8,9 @@
 package effector
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
@@ -76,6 +79,25 @@ func (a *ActionSpec) Allows(identity string) bool {
 		return false
 	}
 	return a.matcher.Allows(id)
+}
+
+// processKey identifies what a plugin process runs: a change means the process must be
+// restarted (source, binary or plugin config).
+func (p *PluginSpec) processKey() string {
+	raw, _ := json.Marshal(struct {
+		Source, Path, Digest string
+		Config               map[string]string
+	}{p.Source, p.Path, p.Digest, p.Config})
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// actionsKey identifies a plugin's actions: a change means ValidateAction and a
+// registry update.
+func (p *PluginSpec) actionsKey() string {
+	raw, _ := json.Marshal(p.Actions)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
 }
 
 // BinaryFunc returns the local binary of a plugin source and its digest.
