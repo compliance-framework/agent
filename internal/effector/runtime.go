@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/compliance-framework/api/pkg/effector/targets"
+	"github.com/google/uuid"
 	"github.com/hashicorp/go-hclog"
 )
 
@@ -19,10 +20,18 @@ type Options struct {
 	Logger   hclog.Logger
 	Launcher Launcher
 
+	// API returns the API client (nil: run without the API: no registration, fetch,
+	// status reports or staleness).
+	API APIFunc
+	// InstanceID is the agent instance registering its actions.
+	InstanceID uuid.UUID
+
 	// Test seams (zero: defaults).
 	RestartBase, RestartMax time.Duration
 	CheckInterval           time.Duration
 	PingTimeout             time.Duration
+	BootstrapRetryBase      time.Duration
+	BootstrapRetryMax       time.Duration
 	// SkipListenerForTests runs without the HTTP listener.
 	SkipListenerForTests bool
 }
@@ -32,8 +41,8 @@ type pluginRT struct {
 	spec atomic.Pointer[PluginSpec]
 }
 
-// Runtime runs effector plugins: supervised processes, the listener and the in-memory
-// effects.
+// Runtime runs effector plugins: supervised processes, the listener, the in-memory effects
+// and the API side (registration, effects fetch, heartbeat block).
 type Runtime struct {
 	opts     Options
 	logger   hclog.Logger
@@ -53,11 +62,14 @@ type Runtime struct {
 	plugins  map[string]*pluginRT
 	pmu      sync.RWMutex // guards plugins
 	started  atomic.Bool
+	apiState apiState
 
-	ready    atomic.Bool
-	closing  atomic.Bool
-	patterns sync.Map // value_pattern -> *targets.ValuePattern (nil when it doesn't compile)
-	bg       sync.WaitGroup
+	ready       atomic.Bool
+	fetched     atomic.Bool // the startup fetch finished (or there is no API)
+	closing     atomic.Bool
+	patterns    sync.Map     // value_pattern -> *targets.ValuePattern (nil when it doesn't compile)
+	lastContact atomic.Int64 // unix nanoseconds of the last successful API call
+	bg          sync.WaitGroup
 }
 
 var _ Deliveries = (*Runtime)(nil)
@@ -110,8 +122,20 @@ func (r *Runtime) Handler() http.Handler {
 	return (&Receiver{Deliveries: r, Verifier: r.verifier, Logger: r.logger}).Handler()
 }
 
-// Ready reports whether startup completed.
+// Ready reports whether startup completed (plugins configured, first fetch processed).
 func (r *Runtime) Ready() bool { return r.ready.Load() && !r.closing.Load() }
+
+// LastContact is the time of the last successful API call (zero before the first).
+func (r *Runtime) LastContact() time.Time {
+	n := r.lastContact.Load()
+	if n == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, n)
+}
+
+// Contacted records a successful API call.
+func (r *Runtime) Contacted() { r.lastContact.Store(time.Now().UnixNano()) }
 
 // Running reports whether the runtime has been started and not shut down.
 func (r *Runtime) Running() bool { return r.started.Load() }
@@ -131,6 +155,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.closing.Store(false)
+	r.fetched.Store(false)
 	for _, name := range sortedKeys(cfg.Plugins) {
 		if err := r.startPlugin(ctx, cfg.Plugins[name]); err != nil {
 			r.stopAllLocked()
@@ -203,9 +228,10 @@ func (r *Runtime) Shutdown(ctx context.Context) {
 	r.registry.Store(NewRegistry(nil))
 }
 
-// bootstrap runs the startup steps after the plugins are up, then reports ready.
+// bootstrap runs the startup steps after the plugins are up: register and fetch every
+// effect when an API is configured, then report ready.
 func (r *Runtime) bootstrap(ctx context.Context) {
-	if ctx.Err() != nil {
+	if !r.startupSync(ctx) {
 		return
 	}
 	r.ready.Store(true)

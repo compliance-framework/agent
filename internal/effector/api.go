@@ -1,0 +1,282 @@
+package effector
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sync/atomic"
+	"time"
+
+	"github.com/compliance-framework/agent/effector/proto"
+	"github.com/compliance-framework/api/pkg/agentconfig"
+	sdktypes "github.com/compliance-framework/api/sdk/types"
+	"github.com/google/uuid"
+)
+
+// API is the part of the sdk's effector client the runtime uses (sdk.Client.Effector
+// implements it).
+type API interface {
+	Register(ctx context.Context, instanceID uuid.UUID, reg sdktypes.EffectorRegistration) (*sdktypes.EffectorRegistrationResult, error)
+	ListAllEffects(ctx context.Context, plugin, state string) ([]sdktypes.Effect, error)
+	ReportStatus(ctx context.Context, effectID string, report sdktypes.EffectStatusReport) error
+}
+
+// RawEffectLister is implemented by API clients that can return the effects list as raw
+// effect objects. Fetch prefers it, so fetched effect documents are exactly what the API
+// sent (as webhook deliveries are), without a round trip through sdktypes.Effect that would
+// drop fields this agent's SDK doesn't know.
+type RawEffectLister interface {
+	ListAllEffectsRaw(ctx context.Context, plugin, state string) ([]json.RawMessage, error)
+}
+
+// APIFunc returns the current API client (the agent rebuilds it when the api block
+// changes), or nil when none is configured.
+type APIFunc func() API
+
+// Timeouts and backoff for API calls.
+const (
+	apiCallTimeout       = 30 * time.Second
+	fetchTimeout         = 5 * time.Minute
+	defaultBootstrapBase = time.Second
+	defaultBootstrapMax  = 5 * time.Minute
+)
+
+// apiState is the runtime's API-facing state.
+type apiState struct {
+	revision  atomic.Int64
+	resyncing atomic.Bool
+}
+
+func (r *Runtime) api() API {
+	if r.opts.API == nil {
+		return nil
+	}
+	return r.opts.API()
+}
+
+// Registration builds the registration body from the config and the plugins' manifests.
+// Action config is never sent.
+func (r *Runtime) Registration() sdktypes.EffectorRegistration {
+	cfg := r.cfg.Load()
+	reg := sdktypes.EffectorRegistration{Plugins: []sdktypes.EffectorPlugin{}, Actions: []sdktypes.EffectorAction{}}
+	if cfg == nil {
+		return reg
+	}
+	reg.Version, reg.BaseURL = cfg.Version, cfg.PublicURL
+	for _, name := range sortedKeys(cfg.Plugins) {
+		spec := cfg.Plugins[name]
+		if rt := r.plugin(name); rt != nil {
+			spec = rt.spec.Load()
+		}
+		manifest := r.sup.Manifest(name)
+		reg.Plugins = append(reg.Plugins, sdktypes.EffectorPlugin{Name: name, Version: manifest.GetVersion(), Digest: spec.Digest})
+		for _, a := range sortedActions(spec.Actions) {
+			reg.Actions = append(reg.Actions, registrationAction(a, CapabilityFor(manifest, a.Effect)))
+		}
+	}
+	return reg
+}
+
+func registrationAction(a *ActionSpec, c *proto.Capability) sdktypes.EffectorAction {
+	out := sdktypes.EffectorAction{
+		Name:               a.Name,
+		Description:        a.Description,
+		Plugin:             a.Plugin,
+		Effect:             a.Effect,
+		RuleKinds:          slices.Clone(a.RuleKinds),
+		Targets:            sdktypes.EffectorActionTargets{Include: nonNil(a.Include), Exclude: nonNil(a.Exclude)},
+		TargetSchemes:      []sdktypes.EffectorTargetScheme{},
+		OnClear:            firstNonEmpty(a.OnClear, c.GetDefaultOnClear(), agentconfig.OnClearNone),
+		PublishTargets:     a.PublishTargets,
+		SupportsExceptions: c.GetSupportsExceptions(),
+		Observations:       []sdktypes.EffectorObservationType{},
+	}
+	if len(out.RuleKinds) == 0 {
+		out.RuleKinds = nonNil(c.GetRuleKinds())
+	}
+	for _, ts := range c.GetTargetSchemes() {
+		out.TargetSchemes = append(out.TargetSchemes, sdktypes.EffectorTargetScheme{
+			Name: ts.GetName(), ValuePattern: ts.GetValuePattern(), Description: ts.GetDescription(), Example: ts.GetExample(),
+		})
+	}
+	for _, o := range c.GetObservations() {
+		out.Observations = append(out.Observations, sdktypes.EffectorObservationType{Type: o.GetType(), Kind: o.GetKind()})
+	}
+	return out
+}
+
+func nonNil(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return slices.Clone(s)
+}
+
+// Revision is the registration revision the API last returned (0 before the first).
+func (r *Runtime) Revision() int64 { return r.apiState.revision.Load() }
+
+// Register registers the instance's actions once and installs the delivery keys.
+func (r *Runtime) Register(ctx context.Context) error {
+	client := r.api()
+	if client == nil {
+		return errors.New("no API client")
+	}
+	cctx, cancel := context.WithTimeout(ctx, apiCallTimeout)
+	defer cancel()
+	res, err := client.Register(cctx, r.opts.InstanceID, r.Registration())
+	if err != nil {
+		return err
+	}
+	r.Contacted()
+	r.apiState.revision.Store(res.Revision)
+	if err := r.verifier.SetKeys(res.DeliveryKeys); err != nil {
+		r.logger.Warn("Some delivery keys were not usable", "error", err)
+	}
+	r.logger.Info("Registered effector actions", "revision", res.Revision, "delivery_keys", len(res.DeliveryKeys))
+	return nil
+}
+
+// retry runs fn with exponential backoff until it succeeds (true) or ctx is done.
+func (r *Runtime) retry(ctx context.Context, what string, fn func(context.Context) error) bool {
+	base, max := r.opts.BootstrapRetryBase, r.opts.BootstrapRetryMax
+	if base <= 0 {
+		base = defaultBootstrapBase
+	}
+	if max <= 0 {
+		max = defaultBootstrapMax
+	}
+	delay := base
+	for {
+		err := fn(ctx)
+		if err == nil {
+			return true
+		}
+		r.logger.Error("Effector "+what+" failed; retrying", "error", err, "retry_in", delay)
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, max)
+	}
+}
+
+// Fetch replaces the in-memory effects with every effect the API holds for the agent and
+// returns the fetched entries that are new or changed generation.
+func (r *Runtime) Fetch(ctx context.Context) ([]*Entry, []*Entry, error) {
+	client := r.api()
+	if client == nil {
+		return nil, nil, errors.New("no API client")
+	}
+	mark := r.store.Mark()
+	cctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	defer cancel()
+	entries, err := listEntries(cctx, client)
+	if err != nil {
+		return nil, nil, err
+	}
+	r.Contacted()
+	changed := r.store.Replace(entries, mark)
+	r.logger.Info("Fetched effects", "count", len(entries), "changed", len(changed))
+	return entries, changed, nil
+}
+
+// listEntries fetches every effect as entries, from the raw documents when the client can
+// return them.
+func listEntries(ctx context.Context, client API) ([]*Entry, error) {
+	if raw, ok := client.(RawEffectLister); ok {
+		docs, err := raw.ListAllEffectsRaw(ctx, "", "")
+		if err != nil {
+			return nil, err
+		}
+		entries := make([]*Entry, 0, len(docs))
+		for i, doc := range docs {
+			entry, err := ParseEntry(doc)
+			if err != nil {
+				return nil, fmt.Errorf("effect %d of the list: %w", i, err)
+			}
+			entries = append(entries, entry)
+		}
+		return entries, nil
+	}
+	effects, err := client.ListAllEffects(ctx, "", "")
+	if err != nil {
+		return nil, err
+	}
+	entries := make([]*Entry, 0, len(effects))
+	for _, e := range effects {
+		entry, err := EntryFromEffect(e)
+		if err != nil {
+			return nil, fmt.Errorf("effect %s: %w", e.ID, err)
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+// startupSync registers (retrying) and fetches every effect (retrying), then queues what's
+// behind (startup steps 2-4).
+func (r *Runtime) startupSync(ctx context.Context) bool {
+	if r.api() == nil {
+		r.fetched.Store(true)
+		return ctx.Err() == nil
+	}
+	if !r.retry(ctx, "registration", r.Register) {
+		return false
+	}
+	var fetched []*Entry
+	if !r.retry(ctx, "effects fetch", func(ctx context.Context) error {
+		var err error
+		fetched, _, err = r.Fetch(ctx)
+		return err
+	}) {
+		return false
+	}
+	r.fetched.Store(true)
+	r.logger.Debug("Startup fetch done", "effects", len(fetched))
+	return true
+}
+
+// HeartbeatBlock is the heartbeat's effector block, or nil when the runtime isn't running or
+// hasn't finished its startup fetch yet (an empty held set would otherwise ask the API for a
+// resync it doesn't need).
+func (r *Runtime) HeartbeatBlock() *sdktypes.EffectorHeartbeat {
+	if !r.Running() || !r.fetched.Load() {
+		return nil
+	}
+	return &sdktypes.EffectorHeartbeat{RegistrationRevision: r.Revision(), HeldDigest: r.store.HeldDigest()}
+}
+
+// HandleHeartbeat processes a heartbeat response: delivery keys replace the verifier's,
+// and resync: true triggers a full fetch and Reconcile.
+func (r *Runtime) HandleHeartbeat(resp *sdktypes.HeartbeatResponse) {
+	r.Contacted()
+	if resp == nil || resp.Effector == nil {
+		return
+	}
+	if err := r.verifier.SetKeys(resp.Effector.DeliveryKeys); err != nil {
+		r.logger.Warn("Some delivery keys were not usable", "error", err)
+	}
+	if resp.Effector.Resync {
+		r.Resync()
+	}
+}
+
+// Resync fetches every effect again in the background and replaces memory. Concurrent
+// requests collapse into one.
+func (r *Runtime) Resync() {
+	if !r.Running() || !r.apiState.resyncing.CompareAndSwap(false, true) {
+		return
+	}
+	r.bg.Add(1)
+	go func() {
+		defer r.bg.Done()
+		defer r.apiState.resyncing.Store(false)
+		r.logger.Info("Resync requested by the API")
+		if _, _, err := r.Fetch(r.ctx); err != nil {
+			r.logger.Error("Resync fetch failed; the next heartbeat asks again", "error", err)
+		}
+	}()
+}
