@@ -1,0 +1,170 @@
+package effector
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
+	"github.com/compliance-framework/api/pkg/agentconfig"
+	"github.com/hashicorp/go-hclog"
+)
+
+// fakePlugin is an in-process effector plugin that records calls.
+type fakePlugin struct {
+	mu       sync.Mutex
+	calls    []string // "Method:effectID:generation" or "Method"
+	helper   ef.HelperServer
+	apply    func(ctx context.Context, e map[string]any) (*proto.Result, error)
+	validate []string
+}
+
+func (p *fakePlugin) record(s string) {
+	p.mu.Lock()
+	p.calls = append(p.calls, s)
+	p.mu.Unlock()
+}
+
+func (p *fakePlugin) Calls() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.calls...)
+}
+
+func (p *fakePlugin) Describe(context.Context) (*proto.Manifest, error) {
+	p.record("Describe")
+	return &proto.Manifest{Name: "fake", Version: "1.0.0", Capabilities: []*proto.Capability{{
+		Effect:         "notify",
+		DefaultOnClear: "resolve",
+		RuleKinds:      []string{"state", "event"},
+		TargetSchemes:  []*proto.TargetScheme{{Name: "slack-channel", ValuePattern: "^#[a-z0-9_-]+$"}},
+	}}}, nil
+}
+
+func (p *fakePlugin) Configure(_ context.Context, _ *proto.ConfigureRequest, helper ef.HelperServer) (*proto.ConfigureResponse, error) {
+	p.record("Configure")
+	p.mu.Lock()
+	p.helper = helper
+	p.mu.Unlock()
+	return &proto.ConfigureResponse{}, nil
+}
+
+func (p *fakePlugin) ValidateAction(_ context.Context, req *proto.ValidateActionRequest) (*proto.ValidateActionResponse, error) {
+	p.record("ValidateAction:" + req.GetAction())
+	return &proto.ValidateActionResponse{Errors: p.validate}, nil
+}
+
+func (p *fakePlugin) call(ctx context.Context, method string, req *proto.EffectRequest) (*proto.Result, error) {
+	var doc map[string]any
+	if err := json.Unmarshal(req.GetEffectDocument(), &doc); err != nil {
+		return nil, err
+	}
+	p.record(fmt.Sprintf("%s:%v:%v", method, doc["id"], doc["generation"]))
+	p.mu.Lock()
+	apply := p.apply
+	p.mu.Unlock()
+	if apply != nil {
+		return apply(ctx, doc)
+	}
+	return &proto.Result{Status: ef.StatusApplied}, nil
+}
+
+func (p *fakePlugin) Apply(ctx context.Context, req *proto.EffectRequest) (*proto.Result, error) {
+	return p.call(ctx, "Apply", req)
+}
+
+func (p *fakePlugin) Clear(ctx context.Context, req *proto.EffectRequest) (*proto.Result, error) {
+	return p.call(ctx, "Clear", req)
+}
+
+func (p *fakePlugin) Reconcile(_ context.Context, req *proto.ReconcileRequest) (*proto.ReconcileResponse, error) {
+	p.record(fmt.Sprintf("Reconcile:%d", len(req.GetEffects())))
+	return &proto.ReconcileResponse{}, nil
+}
+
+type fakeProc struct {
+	exited atomic.Bool
+}
+
+func (p *fakeProc) Exited() bool { return p.exited.Load() }
+func (p *fakeProc) Ping() error {
+	if p.exited.Load() {
+		return fmt.Errorf("exited")
+	}
+	return nil
+}
+func (p *fakeProc) Kill() { p.exited.Store(true) }
+
+// fakeLauncher launches fakePlugins; every launch shares plugin (a new process of the same
+// plugin binary).
+type fakeLauncher struct {
+	plugin   *fakePlugin
+	mu       sync.Mutex
+	procs    []*fakeProc
+	launches int
+	failNext int // the next failNext launches fail
+}
+
+func (l *fakeLauncher) FailNext(n int) {
+	l.mu.Lock()
+	l.failNext = n
+	l.mu.Unlock()
+}
+
+func (l *fakeLauncher) Launch(context.Context, *PluginSpec, hclog.Logger) (Plugin, Process, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.failNext > 0 {
+		l.failNext--
+		return nil, nil, fmt.Errorf("launch failed")
+	}
+	l.launches++
+	p := &fakeProc{}
+	l.procs = append(l.procs, p)
+	return l.plugin, p, nil
+}
+
+func (l *fakeLauncher) lastProc() *fakeProc {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.procs[len(l.procs)-1]
+}
+
+func (l *fakeLauncher) Launches() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.launches
+}
+
+func testPluginConfig() (*agentconfig.Effector, map[string]*agentconfig.Plugin) {
+	block := &agentconfig.Effector{Listen: "127.0.0.1:0", PublicURL: "https://agent.example.test"}
+	plugins := map[string]*agentconfig.Plugin{
+		"slack": {
+			Type:   agentconfig.PluginTypeEffector,
+			Source: "./fake",
+			Config: map[string]string{"token": "t"},
+			Actions: map[string]agentconfig.Action{
+				"notify-platform": {
+					Effect:  "notify",
+					Targets: agentconfig.ActionTargets{Include: []string{"slack-channel:#platform-*"}, Exclude: []string{"slack-channel:#platform-exec"}},
+					Config:  map[string]any{"template": "short", "n": 3},
+				},
+			},
+		},
+	}
+	return block, plugins
+}
+
+func testConfig(t *testing.T) *Config {
+	t.Helper()
+	block, plugins := testPluginConfig()
+	cfg, err := BuildConfig(block, plugins, "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cfg
+}
