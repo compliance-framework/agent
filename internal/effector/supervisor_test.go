@@ -1,30 +1,52 @@
 package effector
 
 import (
+	"context"
 	"errors"
+	"sync"
 	"testing"
+	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// newTestSupervisor returns a supervisor over a fakeLauncher.
-func newTestSupervisor(t *testing.T, p *fakePlugin) (*Supervisor, *fakeLauncher) {
+// newTestSupervisor returns a supervisor over a fakeLauncher with fast restarts, recording
+// the plugins OnRestart was called for.
+func newTestSupervisor(t *testing.T, p *fakePlugin) (*Supervisor, *fakeLauncher, func() []string) {
 	t.Helper()
 	l := &fakeLauncher{plugin: p}
-	s := &Supervisor{Launcher: l, Helper: func(string) ef.HelperServer { return nopHelper{} }}
+	var mu sync.Mutex
+	var restarted []string
+	s := &Supervisor{
+		Launcher:      l,
+		Helper:        func(string) ef.HelperServer { return nopHelper{} },
+		RestartBase:   5 * time.Millisecond,
+		RestartMax:    20 * time.Millisecond,
+		CheckInterval: 5 * time.Millisecond,
+		PingTimeout:   50 * time.Millisecond,
+		OnRestart: func(name string) {
+			mu.Lock()
+			restarted = append(restarted, name)
+			mu.Unlock()
+		},
+	}
 	t.Cleanup(func() {
 		for _, name := range s.Names() {
 			s.Stop(name)
 		}
 	})
-	return s, l
+	return s, l, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), restarted...)
+	}
 }
 
 func TestSupervisor_StartInitializesAndStop(t *testing.T) {
 	p := &fakePlugin{}
-	s, l := newTestSupervisor(t, p)
+	s, l, _ := newTestSupervisor(t, p)
 	require.NoError(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]))
 
 	assert.Equal(t, []string{"Describe", "Configure", "ValidateAction:notify-platform"}, p.Calls())
@@ -62,7 +84,7 @@ func TestSupervisor_StartChecksActions(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			s, l := newTestSupervisor(t, tc.plugin)
+			s, l, _ := newTestSupervisor(t, tc.plugin)
 			spec := testConfig(t).Plugins["slack"]
 			if tc.change != nil {
 				tc.change(spec.Actions["notify-platform"])
@@ -77,16 +99,49 @@ func TestSupervisor_StartChecksActions(t *testing.T) {
 	}
 
 	t.Run("launch failure", func(t *testing.T) {
-		s, l := newTestSupervisor(t, &fakePlugin{})
+		s, l, _ := newTestSupervisor(t, &fakePlugin{})
 		l.FailNext(1)
 		assert.ErrorContains(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]), "launch failed")
 		assert.Empty(t, s.Names())
 	})
 }
 
+// TestSupervisor_RestartsCrashedPlugin: an exited process is relaunched with backoff (here
+// after two failed launches), configured again, and OnRestart is called once it is up.
+func TestSupervisor_RestartsCrashedPlugin(t *testing.T) {
+	p := &fakePlugin{}
+	s, l, restarted := newTestSupervisor(t, p)
+	require.NoError(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]))
+
+	l.FailNext(2)
+	l.lastProc().Kill() // crash
+	waitUntil(t, "restart", func() bool { return len(restarted()) == 1 })
+	assert.True(t, s.Ready("slack"))
+	assert.Equal(t, 2, l.Launches(), "two failed launches, then one that worked")
+	assert.Equal(t, 2, countCalls(p.Calls(), "Configure"), "configured once per process")
+	assert.Equal(t, []string{"slack"}, restarted())
+}
+
+func TestSupervisor_HungPingRestarts(t *testing.T) {
+	s, l, restarted := newTestSupervisor(t, &fakePlugin{})
+	require.NoError(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]))
+	l.lastProc().hang.Store(true)
+	waitUntil(t, "restart", func() bool { return len(restarted()) == 1 && s.Ready("slack") })
+	assert.Equal(t, 2, l.Launches())
+}
+
+// TestSupervisor_Supervise: a plugin that failed to start is still supervised: the watcher
+// starts it with the restart backoff and calls OnRestart.
+func TestSupervisor_Supervise(t *testing.T) {
+	s, _, restarted := newTestSupervisor(t, &fakePlugin{})
+	s.Supervise(testConfig(t).Plugins["slack"])
+	waitUntil(t, "started by the watcher", func() bool { return s.Ready("slack") })
+	assert.Equal(t, []string{"slack"}, restarted())
+}
+
 func TestSupervisor_UpdateActions(t *testing.T) {
 	p := &fakePlugin{}
-	s, l := newTestSupervisor(t, p)
+	s, l, _ := newTestSupervisor(t, p)
 	require.NoError(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]))
 
 	next := testConfig(t).Plugins["slack"]
@@ -101,6 +156,21 @@ func TestSupervisor_UpdateActions(t *testing.T) {
 	missing := testConfig(t).Plugins["slack"]
 	missing.Name = "other"
 	assert.True(t, errors.Is(s.UpdateActions(t.Context(), missing), ErrPluginUnavailable))
+
+	// UpdateActions racing restarts (run with -race).
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 20 {
+			_ = s.UpdateActions(context.Background(), next)
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	for i := range 3 {
+		l.lastProc().Kill()
+		waitUntil(t, "restart", func() bool { return l.Launches() == i+2 && s.Ready("slack") })
+	}
+	<-done
 }
 
 func countCalls(calls []string, want string) int {

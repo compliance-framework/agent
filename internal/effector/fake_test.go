@@ -7,6 +7,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
@@ -88,10 +89,14 @@ func (p *fakePlugin) Reconcile(_ context.Context, req *proto.ReconcileRequest) (
 
 type fakeProc struct {
 	exited atomic.Bool
+	hang   atomic.Bool // Ping blocks until the process is killed
 }
 
 func (p *fakeProc) Exited() bool { return p.exited.Load() }
 func (p *fakeProc) Ping() error {
+	for p.hang.Load() && !p.exited.Load() {
+		time.Sleep(time.Millisecond)
+	}
 	if p.exited.Load() {
 		return fmt.Errorf("exited")
 	}
@@ -167,4 +172,15 @@ func testConfig(t *testing.T) *Config {
 		t.Fatal(err)
 	}
 	return cfg
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 }

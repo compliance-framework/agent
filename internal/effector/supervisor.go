@@ -6,11 +6,22 @@ import (
 	"fmt"
 	"slices"
 	"sync"
+	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/pkg/effector/targets"
 	"github.com/hashicorp/go-hclog"
+)
+
+// Restart backoff for crashed plugins (plugin-runtime.md#processes).
+const (
+	DefaultRestartBase   = time.Second
+	DefaultRestartMax    = time.Minute
+	DefaultCheckInterval = time.Second
+	// DefaultPingTimeout bounds a health ping: a plugin that doesn't answer in time is
+	// restarted like one that exited.
+	DefaultPingTimeout = 5 * time.Second
 )
 
 // ErrPluginUnavailable is returned for calls to a plugin that is starting, restarting or
@@ -28,15 +39,25 @@ type supervised struct {
 	proc     Process
 	manifest *proto.Manifest
 	ready    bool
+
+	stop chan struct{}
+	done chan struct{}
 }
 
 // Supervisor runs one long-lived process per effector plugin, initialized with Describe,
-// Configure and ValidateAction for every action. Helper returns the EffectorHelper served
-// to a plugin (nil: one that holds no effects).
+// Configure and ValidateAction for every action, and restarts crashed or hung ones with
+// backoff (1s doubling to 1m). After a restart it calls OnRestart, which replays the
+// plugin's effects and reconciles. Helper returns the EffectorHelper served to a plugin
+// (nil: one that holds no effects).
 type Supervisor struct {
-	Launcher Launcher
-	Logger   hclog.Logger
-	Helper   func(plugin string) ef.HelperServer
+	Launcher      Launcher
+	Logger        hclog.Logger
+	Helper        func(plugin string) ef.HelperServer
+	OnRestart     func(plugin string)
+	RestartBase   time.Duration
+	RestartMax    time.Duration
+	CheckInterval time.Duration
+	PingTimeout   time.Duration
 
 	mu      sync.Mutex
 	plugins map[string]*supervised
@@ -50,7 +71,7 @@ func (s *Supervisor) logger() hclog.Logger {
 }
 
 // Start launches and initializes spec's plugin (Describe, Configure, ValidateAction for
-// every action) and keeps it. An error leaves nothing running.
+// every action) and supervises it. An error leaves nothing running.
 func (s *Supervisor) Start(ctx context.Context, spec *PluginSpec) error {
 	s.mu.Lock()
 	_, running := s.plugins[spec.Name]
@@ -66,8 +87,15 @@ func (s *Supervisor) Start(ctx context.Context, spec *PluginSpec) error {
 	return nil
 }
 
+// Supervise supervises spec's plugin without starting it first: the watcher finds it down
+// and starts it with the restart backoff, calling OnRestart once it is up. It is for a
+// plugin that failed to start, so it isn't left unsupervised.
+func (s *Supervisor) Supervise(spec *PluginSpec) {
+	s.add(s.newSupervised(spec))
+}
+
 func (s *Supervisor) newSupervised(spec *PluginSpec) *supervised {
-	return &supervised{name: spec.Name, spec: spec, logger: s.logger().Named(spec.Name)}
+	return &supervised{name: spec.Name, spec: spec, logger: s.logger().Named(spec.Name), stop: make(chan struct{}), done: make(chan struct{})}
 }
 
 func (s *Supervisor) add(sp *supervised) {
@@ -77,6 +105,7 @@ func (s *Supervisor) add(sp *supervised) {
 	}
 	s.plugins[sp.name] = sp
 	s.mu.Unlock()
+	go s.watch(sp)
 }
 
 // launch starts a process and initializes it; on failure the process is killed.
@@ -188,6 +217,100 @@ func CapabilityFor(m *proto.Manifest, effect string) *proto.Capability {
 	return nil
 }
 
+// watch restarts the plugin when its process exits or stops answering pings.
+func (s *Supervisor) watch(sp *supervised) {
+	defer close(sp.done)
+	interval := s.CheckInterval
+	if interval <= 0 {
+		interval = DefaultCheckInterval
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-sp.stop:
+			return
+		case <-ticker.C:
+		}
+		sp.mu.RLock()
+		proc := sp.proc
+		sp.mu.RUnlock()
+		if proc != nil && !proc.Exited() && s.ping(proc) == nil {
+			continue
+		}
+		sp.logger.Warn("Effector plugin is down; restarting")
+		sp.mu.Lock()
+		sp.ready = false
+		if sp.proc != nil {
+			sp.proc.Kill()
+		}
+		sp.client, sp.proc = nil, nil
+		sp.mu.Unlock()
+		if !s.restart(sp) {
+			return
+		}
+		if s.OnRestart != nil {
+			s.OnRestart(sp.name)
+		}
+	}
+}
+
+// errPingTimeout is a health ping that didn't answer in time.
+var errPingTimeout = errors.New("effector plugin did not answer a ping in time")
+
+// ping pings proc, giving up after PingTimeout (the stuck call ends when the process is
+// killed for the restart).
+func (s *Supervisor) ping(proc Process) error {
+	timeout := s.PingTimeout
+	if timeout <= 0 {
+		timeout = DefaultPingTimeout
+	}
+	done := make(chan error, 1)
+	go func() { done <- proc.Ping() }()
+	t := time.NewTimer(timeout)
+	defer t.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-t.C:
+		return errPingTimeout
+	}
+}
+
+// restart relaunches with backoff until it succeeds (true) or the plugin is stopped.
+func (s *Supervisor) restart(sp *supervised) bool {
+	base, max := s.RestartBase, s.RestartMax
+	if base <= 0 {
+		base = DefaultRestartBase
+	}
+	if max <= 0 {
+		max = DefaultRestartMax
+	}
+	delay := base
+	for {
+		select {
+		case <-sp.stop:
+			return false
+		case <-time.After(delay):
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			select {
+			case <-sp.stop:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		err := s.launch(ctx, sp)
+		cancel()
+		if err == nil {
+			return true
+		}
+		sp.logger.Error("Effector plugin restart failed", "error", err, "retry_in", min(delay*2, max))
+		delay = min(delay*2, max)
+	}
+}
+
 // Client returns the plugin's client while it is ready.
 func (s *Supervisor) Client(name string) (Plugin, error) {
 	s.mu.Lock()
@@ -247,7 +370,7 @@ func (s *Supervisor) UpdateActions(ctx context.Context, spec *PluginSpec) error 
 	return nil
 }
 
-// Stop kills the plugin and forgets it.
+// Stop stops supervising the plugin, kills it and forgets it.
 func (s *Supervisor) Stop(name string) {
 	s.mu.Lock()
 	sp := s.plugins[name]
@@ -256,6 +379,8 @@ func (s *Supervisor) Stop(name string) {
 	if sp == nil {
 		return
 	}
+	close(sp.stop)
+	<-sp.done
 	sp.mu.Lock()
 	sp.ready = false
 	if sp.proc != nil {
