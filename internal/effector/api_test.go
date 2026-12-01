@@ -28,6 +28,8 @@ type fakeAPI struct {
 	mu           sync.Mutex
 	effects      []map[string]any // what GET /api/agent/effects returns
 	registration map[string]any
+	statuses     []string // "id:gen:status"
+	statusBodies []map[string]any
 	resync       bool
 }
 
@@ -66,6 +68,21 @@ func (f *fakeAPI) handler() http.Handler {
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": page, "meta": meta})
 	})
+	mux.HandleFunc("PUT /api/agent/effects/{id}/status", func(w http.ResponseWriter, r *http.Request) {
+		f.checkAuth(r)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		id := r.PathValue("id")
+		f.mu.Lock()
+		f.statuses = append(f.statuses, id+":"+strconv.Itoa(int(body["generation"].(float64)))+":"+body["status"].(string))
+		f.statusBodies = append(f.statusBodies, body)
+		f.mu.Unlock()
+		if id == "conflict" {
+			w.WriteHeader(http.StatusConflict)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	mux.HandleFunc("POST /api/agent/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
 		resync := f.resync
@@ -84,6 +101,12 @@ func (f *fakeAPI) checkAuth(r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get(sdktypes.EffectorProtocolHeader) != "1" {
 		f.t.Errorf("%s %s: auth %q protocol %q", r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get(sdktypes.EffectorProtocolHeader))
 	}
+}
+
+func (f *fakeAPI) Statuses() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.statuses...)
 }
 
 func apiEffect(id string, gen, applied int64, transition, state string) map[string]any {
@@ -144,10 +167,12 @@ func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
 	assert.True(t, r.Verifier().HasKeys())
 	assert.False(t, r.LastContact().IsZero())
 
-	// Startup fetch, both pages.
-	assert.Equal(t, 3, r.Store().Len())
-	held, _ := r.Store().Get("e-behind")
-	assert.True(t, held.Behind())
+	// Startup fetch, both pages; e-behind applied (the accepted status merged in), e-cleared
+	// cleared and dropped.
+	waitUntil(t, "startup reports accepted", func() bool {
+		held, ok := r.Store().Get("e-behind")
+		return r.Store().Len() == 2 && ok && !held.Behind()
+	})
 
 	// A delivery signed with the registered key, through the listener.
 	now := time.Now().Unix()
@@ -161,7 +186,7 @@ func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
-	assert.Equal(t, 4, r.Store().Len())
+	waitUntil(t, "delivery reported", func() bool { return countPrefix(f.Statuses(), "e-new:1:applied") == 1 })
 
 	// Heartbeat block, then a resync that drops e-current and adds e-resync.
 	block := r.HeartbeatBlock()

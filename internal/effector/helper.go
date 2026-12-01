@@ -1,0 +1,72 @@
+package effector
+
+import (
+	"context"
+	"slices"
+
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+// helperFor is the EffectorHelper served to a plugin.
+func (r *Runtime) helperFor(plugin string) ef.HelperServer {
+	return &helper{r: r, plugin: plugin}
+}
+
+// helper serves EffectorHelper to one plugin: ListEffects from memory and ReportStatus
+// forwarded to the API. Observe and GetContext are not in phase 1.
+type helper struct {
+	nopHelper
+	r      *Runtime
+	plugin string
+}
+
+func (h *helper) ListEffects(_ context.Context, req *proto.ListEffectsRequest) (*proto.ListEffectsResponse, error) {
+	reg := h.r.registry.Load()
+	out := &proto.ListEffectsResponse{}
+	for _, e := range h.r.entriesFor(h.plugin) {
+		if req.GetAction() != "" && e.Action() != req.GetAction() {
+			continue
+		}
+		if req.GetTarget() != "" && e.Effect.Target.Identity != req.GetTarget() {
+			continue
+		}
+		a, _ := reg.Action(e.Action())
+		er, err := h.r.effectRequest(a, e)
+		if err != nil {
+			// An unusable request: the effect is reported failed, and the plugin never
+			// gets it.
+			continue
+		}
+		out.Effects = append(out.Effects, er)
+	}
+	return out, nil
+}
+
+func (h *helper) ReportStatus(_ context.Context, req *proto.ReportStatusRequest) (*proto.ReportStatusResponse, error) {
+	e, ok := h.r.store.Get(req.GetEffectId())
+	if !ok {
+		return nil, status.Errorf(codes.NotFound, "effect %s is not held", req.GetEffectId())
+	}
+	a, ok := h.r.registry.Load().Action(e.Action())
+	if !ok || a.Plugin != h.plugin {
+		return nil, status.Errorf(codes.NotFound, "effect %s is not held for this plugin", req.GetEffectId())
+	}
+	if req.GetResult() == nil {
+		return nil, status.Error(codes.InvalidArgument, "result is required")
+	}
+	if !slices.Contains(validStatuses, req.GetResult().GetStatus()) {
+		return nil, status.Errorf(codes.InvalidArgument, "unknown status %q", req.GetResult().GetStatus())
+	}
+	gen := int64(req.GetGeneration())
+	if gen < e.Generation() {
+		return &proto.ReportStatusResponse{}, nil // dropped: an older generation
+	}
+	if gen > e.Generation() {
+		return nil, status.Errorf(codes.InvalidArgument, "generation %d is newer than the held %d", gen, e.Generation())
+	}
+	h.r.report(e, req.GetResult())
+	return &proto.ReportStatusResponse{}, nil
+}
