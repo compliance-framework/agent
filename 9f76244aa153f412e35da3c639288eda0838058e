@@ -1,0 +1,5 @@
+lisa-design:
+- go.mod carries `replace github.com/compliance-framework/api => ../api` on purpose (user override of AGENTS.md and GO-MOD-001 for this stack): the api effectors stack is unreleased; the last PR of the stack (chore(deps): use api v0.23.0-rc1) removes it. CI fails on module resolution until then; accepted.
+- cmd.toRuntime refuses enabled `type: effector` plugins until the cmd wiring PR (effector mode) replaces the guard: the replaced api's agentconfig accepts effector plugins, and without the guard the agent would schedule one as a collector.
+- The proto carries the whole phase 1 contract (params_schema, EffectRequest.params, HandleExternal, ListTargets, Observe, GetContext) in this first PR so it is generated once; optional RPCs answer Unimplemented, as runner's GRPCServer.Init does.
+- Parameter names are kept as read (PoC follow-up 7): the plugin contract (package doc and Capability.params_schema comment) requires lowercase snake_case parameter names instead of the agent preserving case.
