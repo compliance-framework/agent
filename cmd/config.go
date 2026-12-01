@@ -55,6 +55,11 @@ var toleratedFileRules = []*regexp.Regexp{
 }
 
 func isToleratedFileRule(e agentconfig.FieldError) bool {
+	// Only a bad cron expression is tolerated: "effector plugins have no schedule" is at the
+	// same path but is a new rule, so it stays fatal.
+	if e.Code != agentconfig.FieldCodeCron {
+		return false
+	}
 	for _, re := range toleratedFileRules {
 		if re.MatchString(e.Path) {
 			return true
@@ -401,6 +406,10 @@ func toRuntime(c agentconfig.Config, skip map[string]string) (*agentConfig, erro
 			}
 		}
 	}
+	if c.Effector != nil && c.HasEnabledEffectorPlugin() {
+		ef := *c.Effector
+		out.Effector = &ef
+	}
 	if c.AgentEvidence != nil {
 		out.AgentEvidence = &agentEvidenceConfig{
 			Enabled:             cloneBool(c.AgentEvidence.Enabled),
@@ -418,11 +427,6 @@ func toRuntime(c agentconfig.Config, skip map[string]string) (*agentConfig, erro
 		if _, skipped := skip[name]; skipped {
 			continue
 		}
-		if p.IsEffector() {
-			// The effector runtime isn't wired in yet: never run an effector plugin as a
-			// collector.
-			return nil, fmt.Errorf("plugin %s: effector plugins are not supported by this agent yet", name)
-		}
 		rp := &agentPlugin{
 			ProtocolVersion: p.ProtocolVersion,
 			protocolSet:     p.ProtocolVersion != 0,
@@ -431,6 +435,11 @@ func toRuntime(c agentconfig.Config, skip map[string]string) (*agentConfig, erro
 			Labels:          copyStringMapKeepEmpty(p.Labels),
 			PolicyData:      p.PolicyData,
 			PolicyBehavior:  p.PolicyBehavior,
+			Type:            p.Type,
+		}
+		if p.IsEffector() {
+			cp := *p
+			rp.effector = &cp
 		}
 		if p.Schedule != nil {
 			s := *p.Schedule
