@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,6 +49,11 @@ const (
 type apiState struct {
 	revision  atomic.Int64
 	resyncing atomic.Bool
+	stale     atomic.Bool
+	// failedOpen are the effects (ID -> generation) cleared by on_stale: fail-open, to
+	// re-apply when API contact comes back.
+	failedOpenMu sync.Mutex
+	failedOpen   map[string]int64
 }
 
 func (r *Runtime) api() API {
@@ -232,6 +238,7 @@ func (r *Runtime) Fetch(ctx context.Context) ([]*Entry, []*Entry, error) {
 	}
 	r.Contacted()
 	changed := r.store.Replace(entries, mark)
+	r.updateHeld()
 	r.logger.Info("Fetched effects", "count", len(entries), "changed", len(changed))
 	return entries, changed, nil
 }

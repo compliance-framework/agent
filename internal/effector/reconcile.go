@@ -2,9 +2,13 @@ package effector
 
 import (
 	"context"
+	"errors"
 	"time"
 
+	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Reconcile calls the plugin's Reconcile with every effect it holds and reports the
@@ -46,10 +50,17 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	start := time.Now()
 	resp, err := client.Reconcile(cctx, req)
+	result := "ok"
 	if err != nil {
+		result = ef.StatusFailed
+		if status.Code(err) == codes.DeadlineExceeded || errors.Is(cctx.Err(), context.DeadlineExceeded) {
+			result = "timeout"
+		}
 		r.logger.Warn("Reconcile failed", "plugin", plugin, "error", err)
 	}
+	r.metrics.call(plugin, MethodReconcile, result, time.Since(start))
 	for _, o := range resp.GetOutcomes() {
 		e := byID[o.GetEffectId()]
 		if e == nil || o.GetResult() == nil {
