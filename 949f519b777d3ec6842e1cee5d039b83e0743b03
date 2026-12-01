@@ -1,0 +1,4 @@
+lisa-design:
+- The Receiver talks to the runtime through the Deliveries interface (Accept, Ready) instead of a *Runtime, so the listener stands alone in this PR and is tested against a fake; the runtime implements it in the next PR. /metrics joins the listener with the metrics PR.
+- Delivery keys arrive later (registration and heartbeat responses): with none installed, deliveries get 503 so the API retries.
+- A webhook-id is remembered only once a delivery is accepted (or verified), so a delivery rejected with 409/410/403/503 is checked again on the API's retry. A repeated effector.verify is answered again: the API waits for the challenge.
