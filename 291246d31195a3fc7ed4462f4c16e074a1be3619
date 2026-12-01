@@ -2,3 +2,6 @@ lisa-design:
 - Split from the plan's PR 4 to stay under 1000 lines: this PR is the Runtime skeleton (plugins, listener, Accept); the next adds registration, the effects fetch and the heartbeat block. Accepted effects are only stored here; the delivery queue PR processes them.
 - Runtime.Apply only starts; a second Apply errors until the config-changes PR implements updates.
 - Target value patterns come from the plugin's manifest (Describe); a scheme the capability doesn't declare, or a pattern that doesn't compile, rejects the delivery (403), compiled patterns are cached per pattern string.
+
+lisa-selfreview:
+- pass 1 (strict): approve, no findings.
