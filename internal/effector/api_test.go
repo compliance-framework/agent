@@ -28,6 +28,7 @@ type fakeAPI struct {
 	mu           sync.Mutex
 	effects      []map[string]any // what GET /api/agent/effects returns
 	registration map[string]any
+	registered   int
 	statuses     []string // "id:gen:status"
 	statusBodies []map[string]any
 	resync       bool
@@ -43,7 +44,7 @@ func (f *fakeAPI) handler() http.Handler {
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		f.mu.Lock()
-		f.registration = body
+		f.registration, f.registered = body, f.registered+1
 		f.mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
 			"revision":      3,
@@ -136,6 +137,7 @@ func newAPIRuntime(t *testing.T, p *fakePlugin, f *fakeAPI, opts Options) (*Runt
 	opts.API = func() API { return client.Effector }
 	opts.InstanceID = uuid.MustParse("7d3f7a4e-8a68-4f57-9a8f-3b8f0b9d6c11")
 	opts.BootstrapRetryBase = 10 * time.Millisecond
+	opts.DisableReconcileTimers = true
 	r := New(opts)
 	t.Cleanup(func() { r.Shutdown(context.Background()) })
 	return r, client
@@ -150,7 +152,8 @@ func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
 		apiEffect("e-current", 1, 1, "activated", "active"),
 		apiEffect("e-cleared", 3, 2, "cleared", "inactive"),
 	}
-	r, client := newAPIRuntime(t, &fakePlugin{}, f, Options{})
+	p := &fakePlugin{}
+	r, client := newAPIRuntime(t, p, f, Options{})
 	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
 	waitUntil(t, "ready", r.Ready)
 
@@ -200,7 +203,11 @@ func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
 	hb, err := client.Heartbeat.Send(t.Context(), sdktypes.Heartbeat{UUID: uuid.New(), CreatedAt: time.Now(), Effector: block})
 	require.NoError(t, err)
 	r.HandleHeartbeat(hb)
-	waitUntil(t, "resync", func() bool { _, ok := r.Store().Get("e-resync"); return ok })
+	waitUntil(t, "resync applied and reconciled", func() bool {
+		_, ok := r.Store().Get("e-resync")
+		c := p.Calls()
+		return ok && c[len(c)-1] == "Reconcile:3"
+	})
 	_, ok := r.Store().Get("e-current")
 	assert.False(t, ok, "resync dropped an effect the API no longer holds")
 }

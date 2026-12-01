@@ -30,6 +30,7 @@ type fakePlugin struct {
 	// paramsSchema is the notify capability's params_schema.
 	paramsSchema []byte
 	params       []map[string]any // EffectRequest.params of each Apply/Clear (nil when unset)
+	reconcile    func(req *proto.ReconcileRequest) *proto.ReconcileResponse
 }
 
 func (p *fakePlugin) Params() []map[string]any {
@@ -111,6 +112,12 @@ func (p *fakePlugin) Clear(ctx context.Context, req *proto.EffectRequest) (*prot
 
 func (p *fakePlugin) Reconcile(_ context.Context, req *proto.ReconcileRequest) (*proto.ReconcileResponse, error) {
 	p.record(fmt.Sprintf("Reconcile:%d", len(req.GetEffects())))
+	p.mu.Lock()
+	reconcile := p.reconcile
+	p.mu.Unlock()
+	if reconcile != nil {
+		return reconcile(req), nil
+	}
 	return &proto.ReconcileResponse{}, nil
 }
 

@@ -88,3 +88,33 @@ func TestSupervisor_RealPluginCrashAndRestart(t *testing.T) {
 		t.Fatal("no ReportStatus from the restarted plugin")
 	}
 }
+
+// TestRuntime_RealPluginCrashRestartReplay: through the runtime, a real plugin process
+// crashes on its first Apply; the supervisor restarts it, the effect is replayed, and the
+// plugin's asynchronous ReportStatus reaches the reporter through the helper.
+func TestRuntime_RealPluginCrashRestartReplay(t *testing.T) {
+	bin := buildFakePlugin(t)
+	block, plugins := testPluginConfig()
+	plugins["slack"].Source = bin
+	plugins["slack"].Config = map[string]string{"crash_marker": filepath.Join(t.TempDir(), "crashed")}
+	cfg, err := BuildConfig(block, plugins, "test", func(_, source string) (string, string, error) { return source, "", nil })
+	require.NoError(t, err)
+	rep := &recordingReporter{}
+	r := New(Options{
+		Reporter:               rep,
+		RestartBase:            50 * time.Millisecond,
+		CheckInterval:          50 * time.Millisecond,
+		DisableReconcileTimers: true,
+		SkipListenerForTests:   true,
+	})
+	require.NoError(t, r.Apply(t.Context(), cfg))
+	defer r.Shutdown(context.Background())
+	waitUntil(t, "ready", r.Ready)
+
+	require.Equal(t, 202, r.Accept(effectDoc("e1", 3, "activated", "active", "slack-channel:#platform-a")).Status)
+	deadline := time.Now().Add(20 * time.Second)
+	for countPrefix(rep.Reports(), "e1:3:applied:posted") == 0 {
+		require.True(t, time.Now().Before(deadline), "reports = %v", rep.Reports())
+		time.Sleep(20 * time.Millisecond)
+	}
+}

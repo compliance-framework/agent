@@ -22,14 +22,15 @@ func newTestRuntimeWith(t *testing.T, p *fakePlugin, rep Reporter, cfg *Config) 
 	t.Helper()
 	l := &fakeLauncher{plugin: p}
 	r := New(Options{
-		Launcher:             l,
-		Reporter:             rep,
-		RetryBase:            20 * time.Millisecond,
-		RetryMax:             40 * time.Millisecond,
-		RestartBase:          10 * time.Millisecond,
-		CheckInterval:        10 * time.Millisecond,
-		PingTimeout:          50 * time.Millisecond,
-		SkipListenerForTests: true,
+		Launcher:               l,
+		Reporter:               rep,
+		RetryBase:              20 * time.Millisecond,
+		RetryMax:               40 * time.Millisecond,
+		RestartBase:            10 * time.Millisecond,
+		CheckInterval:          10 * time.Millisecond,
+		PingTimeout:            50 * time.Millisecond,
+		SkipListenerForTests:   true,
+		DisableReconcileTimers: true,
 	})
 	require.NoError(t, r.Apply(t.Context(), cfg))
 	t.Cleanup(func() { r.Shutdown(context.Background()) })

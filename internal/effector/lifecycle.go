@@ -2,6 +2,7 @@ package effector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -27,4 +28,128 @@ func (r *Runtime) stopServices(ctx context.Context) {
 		cancel()
 		r.receiver = nil
 	}
+}
+
+// update applies a changed configuration to a running runtime
+// (plugin-runtime.md#configuration-changes). For each plugin whose source, config or
+// actions changed: stop starting calls for it (deliveries are queued), let in-flight calls
+// finish up to their timeout, restart it if its source or config changed (otherwise only
+// run ValidateAction), then re-register and resume: process the queue, then Reconcile.
+// Plugins that didn't change aren't touched; effects in memory are kept.
+//
+// On an error the runtime keeps running with what could be applied (a plugin that failed
+// keeps its previous configuration) and records that as its configuration, so the caller
+// can re-apply the previous one (the agent falls back to it).
+func (r *Runtime) update(ctx context.Context, cfg *Config) error {
+	cur := r.cfg.Load()
+	applied := *cfg
+	applied.Plugins = map[string]*PluginSpec{}
+	if cur.Listen != cfg.Listen || cur.TLSCert != cfg.TLSCert || cur.TLSKey != cfg.TLSKey {
+		r.logger.Warn("effector.listen and effector.tls changes take effect after an agent restart")
+	}
+	var touched []string // plugins to resume and reconcile
+	reregister := cur.PublicURL != cfg.PublicURL || cur.Version != cfg.Version
+	var errs []error
+
+	for _, name := range sortedKeys(cur.Plugins) {
+		if _, ok := cfg.Plugins[name]; !ok {
+			r.logger.Info("Effector plugin removed or disabled; stopping it", "plugin", name)
+			r.stopPlugin(ctx, name)
+			reregister = true
+		}
+	}
+	for _, name := range sortedKeys(cfg.Plugins) {
+		next := cfg.Plugins[name]
+		old, existed := cur.Plugins[name]
+		if !existed {
+			r.logger.Info("Effector plugin added", "plugin", name)
+			if err := r.startPlugin(ctx, next, false); err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			applied.Plugins[name] = next
+			reregister = true
+			continue
+		}
+		rt := r.plugin(name)
+		if rt == nil {
+			continue
+		}
+		applied.Plugins[name] = old
+		restart := old.processKey() != next.processKey()
+		revalidate := old.actionsKey() != next.actionsKey()
+		if !restart && !revalidate {
+			rt.setSpec(next) // timeouts, concurrency, reconcile interval
+			rt.q.setMax(next.MaxConcurrency)
+			applied.Plugins[name] = next
+			continue
+		}
+		rt.changing.Store(true)
+		rt.q.Pause()
+		dctx, cancel := context.WithTimeout(ctx, r.drainTimeout(rt.spec.Load()))
+		if !rt.q.Drain(dctx) {
+			r.logger.Warn("Timed out waiting for effector plugin calls to finish", "plugin", name)
+		}
+		cancel()
+		var err error
+		if restart {
+			r.logger.Info("Effector plugin source or config changed; restarting it", "plugin", name)
+			r.sup.Stop(name)
+			if err = r.sup.Start(ctx, next); err != nil {
+				r.logger.Error("Effector plugin failed to start with the new configuration; restarting the previous one", "plugin", name, "error", err)
+				if perr := r.sup.Start(ctx, old); perr != nil {
+					r.logger.Error("Effector plugin failed to restart with its previous configuration; retrying it with backoff", "plugin", name, "error", perr)
+					// Keep supervising it: the watcher retries the previous configuration
+					// with the restart backoff and replays its effects once it is up.
+					r.sup.Supervise(old)
+				}
+			}
+		} else {
+			r.logger.Info("Effector plugin actions changed; validating them", "plugin", name)
+			err = r.sup.UpdateActions(ctx, next)
+		}
+		if err != nil {
+			errs = append(errs, err)
+			rt.changing.Store(false)
+			rt.q.Resume()
+			continue
+		}
+		rt.setSpec(next)
+		rt.q.setMax(next.MaxConcurrency)
+		applied.Plugins[name] = next
+		touched = append(touched, name)
+		reregister = true
+	}
+
+	r.cfg.Store(&applied)
+	r.registry.Store(NewRegistry(&applied))
+	for _, name := range touched {
+		if rt := r.plugin(name); rt != nil {
+			rt.changing.Store(false)
+			rt.q.Resume()
+		}
+	}
+	if reregister {
+		r.reregister(touched)
+	}
+	return errors.Join(errs...)
+}
+
+// reregister registers the new action set in the background, then reconciles the plugins
+// that changed.
+func (r *Runtime) reregister(touched []string) {
+	r.bg.Add(1)
+	go func() {
+		defer r.bg.Done()
+		ctx := r.ctx
+		if r.api() != nil && !r.retry(ctx, "re-registration", r.Register) {
+			return
+		}
+		for _, name := range touched {
+			if rt := r.plugin(name); rt != nil {
+				rt.q.WaitIdle(ctx)
+				r.Reconcile(ctx, name, true)
+			}
+		}
+	}()
 }
