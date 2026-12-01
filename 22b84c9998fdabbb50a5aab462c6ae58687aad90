@@ -1,3 +1,6 @@
 lisa-design:
 - Metrics live in the runtime's own prometheus.Registry (not the global default), served only on the effector listener; a nil *Metrics records nothing, so the receiver and supervisor stay usable without it.
 - on_stale fail-closed keeps effects as they are and logs: blocking targets without an effect isn't in phase 1. fail-open clears without reporting (the API is unreachable) and re-applies on recovery; it fires once per stale period.
+
+lisa-selfreview:
+- pass 1 (strict): approve, no findings.
