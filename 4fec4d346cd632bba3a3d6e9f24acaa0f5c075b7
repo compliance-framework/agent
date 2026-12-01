@@ -1,0 +1,4 @@
+lisa-design:
+- The plan's "plugin supervisor" PR is split in two to stay under 1000 counted lines: this one starts and initializes plugins; the next (restart crashed plugins) adds the watcher, health pings and restart backoff. Stop here only kills the process.
+- internal/effector is unreachable until the cmd wiring PR; each PR in between adds a piece of the runtime with its tests.
+- PluginSpec/ActionSpec are the runtime's resolved view of agentconfig (durations parsed, defaults applied, matchers compiled), built by BuildConfig; the operator's action params land with the params PR.
