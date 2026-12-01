@@ -3,3 +3,6 @@ lisa-design:
 - HeartbeatBlock is nil until the startup fetch finished, so an empty held set never makes the API ask for a resync it doesn't need.
 - Fetched effects are kept as the raw documents the API sent (RawEffectLister, implemented by NewSDKAPI over the sdk's authenticated request), like webhook deliveries; ListAllEffects (parsed) is only a fallback for clients without it.
 - Resync here refetches only; queuing what's behind and reconciling join with the delivery-queue and reconcile PRs.
+
+lisa-selfreview:
+- pass 1 (strict): approve, no findings.
