@@ -2,10 +2,12 @@ package effector
 
 import (
 	"context"
+	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/pkg/agentconfig"
+	sdktypes "github.com/compliance-framework/api/sdk/types"
 )
 
 // onClear is the action's on_clear: its own, else the plugin's default for the effect, else
@@ -35,7 +37,7 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 			// The current config refuses the target (a fetched effect the API shouldn't
 			// hold, or one held from before the action's targets narrowed): report failed
 			// without calling the plugin, and don't retry.
-			r.report(ctx, e, failedResult("target refused by the agent: "+reason))
+			r.report(e, failedResult("target refused by the agent: "+reason))
 			return false
 		}
 		client, err := r.sup.Client(plugin)
@@ -47,17 +49,18 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 		if err != nil {
 			// An unusable request fails the same way on a retry: report failed without
 			// calling the plugin, and don't retry. A new generation is delivered as usual.
-			r.report(ctx, e, failedResult(err.Error()))
+			r.report(e, failedResult(err.Error()))
 			return false
 		}
 		res := callEffect(ctx, client, rt.spec.Load(), e, req)
-		r.report(ctx, e, res)
+		r.report(e, res)
 		return res.GetStatus() == ef.StatusFailed && !e.IsEvent()
 	}
 }
 
-// report sends a result to the API, dropping it when a newer generation is held.
-func (r *Runtime) report(ctx context.Context, e *Entry, res *proto.Result) {
+// report queues a result for the API (see outbox: in order per effect, retried until the
+// API accepts or refuses it), dropping it when a newer generation is held.
+func (r *Runtime) report(e *Entry, res *proto.Result) {
 	if held := r.store.Generation(e.ID()); held > e.Generation() {
 		r.logger.Debug("Dropping a report for an older generation", "effect", e.ID(), "generation", e.Generation(), "held", held)
 		return
@@ -68,10 +71,45 @@ func (r *Runtime) report(ctx context.Context, e *Entry, res *proto.Result) {
 	} else {
 		log.Debug("Effect result", "message", res.GetMessage())
 	}
-	if r.opts.Reporter == nil {
+	o := r.outbox.Load()
+	if r.opts.Reporter == nil || o == nil {
+		r.accepted(&pendingReport{e: e, res: res, at: time.Now().UTC()})
 		return
 	}
-	if err := r.opts.Reporter.Report(ctx, e.ID(), e.Generation(), res); err != nil {
-		log.Error("Failed to report effect status", "error", err)
+	o.submit(e, res)
+}
+
+// accepted records a report the API accepted: it is merged into the held entry's applied
+// block, and a final status drops the effect from memory (the API no longer holds it).
+func (r *Runtime) accepted(p *pendingReport) {
+	if err := r.store.MergeApplied(p.e.ID(), p.e.Generation(), p.res, p.at); err != nil {
+		r.logger.Warn("Could not merge the reported status into the held effect", "effect", p.e.ID(), "error", err)
 	}
+	if isFinal(p.e, p.res.GetStatus()) {
+		r.store.Remove(p.e.ID(), p.e.Generation())
+	}
+}
+
+// isFinal reports whether, after reporting status for e, the API no longer holds e
+// (wire-interface.md "What the agent holds"), so the agent drops it too:
+//   - a finished or inactive state effect reported applied;
+//   - an event effect with any final status (applied, failed, dismissed).
+func isFinal(e *Entry, statusValue string) bool {
+	if e.IsEvent() {
+		return statusValue == ef.StatusApplied || statusValue == ef.StatusFailed || statusValue == ef.StatusDismissed
+	}
+	switch e.Effect.State {
+	case sdktypes.EffectStateFinished, sdktypes.EffectStateInactive:
+		return statusValue == ef.StatusApplied
+	}
+	return false
+}
+
+// entriesFor returns the held effects for plugin's actions.
+func (r *Runtime) entriesFor(plugin string) []*Entry {
+	reg := r.registry.Load()
+	return r.store.Filter(func(e *Entry) bool {
+		a, ok := reg.Action(e.Action())
+		return ok && a.Plugin == plugin
+	})
 }
