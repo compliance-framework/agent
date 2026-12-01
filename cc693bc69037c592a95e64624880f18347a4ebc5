@@ -1,0 +1,4 @@
+lisa-design:
+- Config changes never drop the held effects or restart the listener: effector.listen and effector.tls changes take effect after an agent restart (logged); the effector block is a locked key for overlays anyway.
+- On a failed update the runtime keeps what it could apply and records that as its configuration (a plugin that failed keeps its previous one) and returns the error, so the agent can fall back.
+- The timer Reconcile is skipped (TryLock) while calls are in flight; startup, resync and post-restart Reconcile wait for them. Reconcile waits up to 10s for queued reports so plugins see their refs.
