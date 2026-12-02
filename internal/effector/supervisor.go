@@ -42,6 +42,11 @@ type supervised struct {
 
 	stop chan struct{}
 	done chan struct{}
+
+	// Restart backoff, used only by the watch goroutine: the next restart's delay, kept
+	// across crashes, and when the current process came up.
+	delay   time.Duration
+	upSince time.Time
 }
 
 // Supervisor runs one long-lived process per effector plugin, initialized with Describe,
@@ -277,7 +282,10 @@ func (s *Supervisor) ping(proc Process) error {
 	}
 }
 
-// restart relaunches with backoff until it succeeds (true) or the plugin is stopped.
+// restart relaunches with backoff until it succeeds (true) or the plugin is stopped. The
+// delay (base doubling to max) carries across crashes and goes back to the base only after
+// the plugin stayed up for max, so one that crashes right after each start is not
+// relaunched every second.
 func (s *Supervisor) restart(sp *supervised) bool {
 	base, max := s.RestartBase, s.RestartMax
 	if base <= 0 {
@@ -286,8 +294,12 @@ func (s *Supervisor) restart(sp *supervised) bool {
 	if max <= 0 {
 		max = DefaultRestartMax
 	}
-	delay := base
+	if sp.delay <= 0 || (!sp.upSince.IsZero() && time.Since(sp.upSince) >= max) {
+		sp.delay = base
+	}
 	for {
+		delay := sp.delay
+		sp.delay = min(delay*2, max)
 		select {
 		case <-sp.stop:
 			return false
@@ -304,10 +316,10 @@ func (s *Supervisor) restart(sp *supervised) bool {
 		err := s.launch(ctx, sp)
 		cancel()
 		if err == nil {
+			sp.upSince = time.Now()
 			return true
 		}
-		sp.logger.Error("Effector plugin restart failed", "error", err, "retry_in", min(delay*2, max))
-		delay = min(delay*2, max)
+		sp.logger.Error("Effector plugin restart failed", "error", err, "retry_in", sp.delay)
 	}
 }
 

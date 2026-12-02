@@ -122,6 +122,62 @@ func TestSupervisor_RestartsCrashedPlugin(t *testing.T) {
 	assert.Equal(t, []string{"slack"}, restarted())
 }
 
+// TestSupervisor_RestartBackoffAcrossCrashes: a plugin that crashes right after each
+// successful start is relaunched with a growing delay (base doubling up to max), not every
+// base interval; after it stays up for max, the delay starts from the base again.
+func TestSupervisor_RestartBackoffAcrossCrashes(t *testing.T) {
+	const base, max = 20 * time.Millisecond, 160 * time.Millisecond
+	l := &fakeLauncher{plugin: &fakePlugin{}}
+	var mu sync.Mutex
+	var ups []time.Time
+	crash := true
+	s := &Supervisor{
+		Launcher: l, Helper: func(string) ef.HelperServer { return nopHelper{} },
+		RestartBase: base, RestartMax: max, CheckInterval: time.Millisecond, PingTimeout: time.Second,
+		OnRestart: func(string) {
+			mu.Lock()
+			ups = append(ups, time.Now())
+			c := crash
+			mu.Unlock()
+			if c {
+				l.lastProc().Kill() // crash right after the restart
+			}
+		},
+	}
+	t.Cleanup(func() { s.Stop("slack") })
+	require.NoError(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]))
+	crashedAt := time.Now()
+	l.lastProc().Kill()
+	restarts := func() []time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]time.Time(nil), ups...)
+	}
+	waitUntil(t, "five restarts", func() bool {
+		if len(restarts()) < 5 {
+			return false
+		}
+		mu.Lock()
+		crash = false
+		mu.Unlock()
+		return true
+	})
+	got := restarts()
+	prev, want := crashedAt, base
+	for i, at := range got[:5] {
+		assert.GreaterOrEqual(t, at.Sub(prev), want, "gap before restart %d", i+1)
+		prev, want = at, min(want*2, max)
+	}
+
+	// Up for longer than max: the next crash restarts after the base delay again.
+	waitUntil(t, "stable", func() bool { return s.Ready("slack") && time.Since(restarts()[len(restarts())-1]) > 2*max })
+	n := len(restarts())
+	crashedAt = time.Now()
+	l.lastProc().Kill()
+	waitUntil(t, "restart after a healthy period", func() bool { return len(restarts()) > n })
+	assert.Less(t, restarts()[n].Sub(crashedAt), max, "the delay was reset to the base")
+}
+
 func TestSupervisor_HungPingRestarts(t *testing.T) {
 	s, l, restarted := newTestSupervisor(t, &fakePlugin{})
 	require.NoError(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]))
