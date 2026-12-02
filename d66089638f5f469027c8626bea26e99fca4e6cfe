@@ -1,0 +1,2 @@
+lisa-addressed:
+#165 thread PRRT_kwDONKnom86-19cQ: effect_document proto comment says it is the effect object (value of "effect", not the webhook body); regenerated; round-trip test and fakeEffector effectDoc use the bare object.
