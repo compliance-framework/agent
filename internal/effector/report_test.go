@@ -272,6 +272,12 @@ func TestRuntime_HelperReportStatusAndListEffects(t *testing.T) {
 	list, err = h.ListEffects(ctx, &proto.ListEffectsRequest{Action: "other"})
 	require.NoError(t, err)
 	assert.Empty(t, list.GetEffects())
+	// A held effect whose target the config refuses (a fetched one, say) is never listed.
+	r.Store().Offer(effectDoc("e-excluded", 1, "activated", "active", "slack-channel:#platform-exec"))
+	list, err = h.ListEffects(ctx, &proto.ListEffectsRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.GetEffects(), 1)
+	assert.Contains(t, string(list.GetEffects()[0].GetEffectDocument()), `"id":"e1"`)
 	_, err = h.Observe(ctx, &proto.ObserveRequest{})
 	assert.Error(t, err, "Observe is not in phase 1")
 }

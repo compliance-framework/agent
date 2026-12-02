@@ -2,6 +2,7 @@ package effector
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
@@ -105,11 +106,17 @@ func isFinal(e *Entry, statusValue string) bool {
 	return false
 }
 
-// entriesFor returns the held effects for plugin's actions.
+// entriesFor returns the held effects for plugin's actions whose target the current config
+// allows (checkTarget). Refused ones stay held (the held digest matches the API's) but are
+// never passed to the plugin.
 func (r *Runtime) entriesFor(plugin string) []*Entry {
 	reg := r.registry.Load()
-	return r.store.Filter(func(e *Entry) bool {
+	held := r.store.Filter(func(e *Entry) bool {
 		a, ok := reg.Action(e.Action())
 		return ok && a.Plugin == plugin
+	})
+	return slices.DeleteFunc(held, func(e *Entry) bool {
+		a, _ := reg.Action(e.Action())
+		return r.checkTarget(a, e) != ""
 	})
 }
