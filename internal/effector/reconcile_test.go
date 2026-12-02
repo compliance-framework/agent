@@ -2,6 +2,7 @@ package effector
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"sync"
 	"testing"
@@ -132,7 +133,7 @@ func TestRuntime_ConfigChanges(t *testing.T) {
 	assert.Equal(t, 2, countPrefix(p.Calls(), "Configure"))
 	waitUntil(t, "third registration and reconcile", func() bool {
 		c := p.Calls()
-		return registrations() == 3 && c[len(c)-1] == "Reconcile:1"
+		return registrations() == 3 && c[len(c)-1] == "Reconcile:0" // e1's target is excluded now
 	})
 
 	// Invalid new actions: rejected, the previous actions stay.
@@ -159,6 +160,83 @@ func TestRuntime_ConfigChanges(t *testing.T) {
 	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
 	assert.True(t, r.sup.Ready("slack"))
 	waitUntil(t, "registration", func() bool { return registrations() >= 5 })
+}
+
+// TestRuntime_NarrowedTargetsAreNotActedOn: after a config change that excludes a held
+// effect's target, that effect stays held (the held digest is unchanged) but is left out of
+// Reconcile, restart replay and ListEffects, and a queued call for it is reported failed
+// without calling the plugin.
+func TestRuntime_NarrowedTargetsAreNotActedOn(t *testing.T) {
+	var mu sync.Mutex
+	var reconciled [][]string
+	p := &fakePlugin{reconcile: func(req *proto.ReconcileRequest) *proto.ReconcileResponse {
+		var ids []string
+		for _, er := range req.GetEffects() {
+			ids = append(ids, effectID(t, er))
+		}
+		mu.Lock()
+		reconciled = append(reconciled, ids)
+		mu.Unlock()
+		return &proto.ReconcileResponse{}
+	}}
+	rep := &recordingReporter{}
+	r, l := newTestRuntime(t, p, rep)
+	r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a"))
+	r.Accept(effectDoc("e2", 1, "activated", "active", "slack-channel:#platform-b"))
+	waitUntil(t, "applied", func() bool { return len(rep.Reports()) == 2 })
+	digest := r.Store().HeldDigest()
+	mu.Lock()
+	reconciled = nil // the startup reconcile
+	mu.Unlock()
+
+	block, plugins := testPluginConfig()
+	act := plugins["slack"].Actions["notify-platform"]
+	act.Targets.Exclude = append(act.Targets.Exclude, "slack-channel:#platform-a")
+	plugins["slack"].Actions["notify-platform"] = act
+	narrowed, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Apply(t.Context(), narrowed))
+	lastReconcile := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		if len(reconciled) == 0 {
+			return nil
+		}
+		return reconciled[len(reconciled)-1]
+	}
+	reconciles := func() int { mu.Lock(); defer mu.Unlock(); return len(reconciled) }
+	waitUntil(t, "reconcile after the change", func() bool { return reconciles() == 1 })
+	assert.Equal(t, []string{"e2"}, lastReconcile())
+	assert.Equal(t, digest, r.Store().HeldDigest(), "the excluded effect stays held")
+
+	list, err := r.helperFor("slack").ListEffects(t.Context(), &proto.ListEffectsRequest{})
+	require.NoError(t, err)
+	require.Len(t, list.GetEffects(), 1)
+	assert.Equal(t, "e2", effectID(t, list.GetEffects()[0]))
+
+	l.lastProc().Kill() // crash: the restart replays and reconciles only e2
+	waitUntil(t, "replay and reconcile", func() bool { return reconciles() == 2 })
+	assert.Equal(t, []string{"e2"}, lastReconcile())
+	assert.Equal(t, 2, countPrefix(p.Calls(), "Apply:e2:1"), "calls = %v", p.Calls())
+	assert.Equal(t, 1, countPrefix(p.Calls(), "Apply:e1:1"), "calls = %v", p.Calls())
+
+	// A call queued for it anyway (a retry, say) is reported failed, not made.
+	rt := r.plugin("slack")
+	rt.q.Enqueue(Task{EffectID: "e1", Generation: 1})
+	waitUntil(t, "refused", func() bool {
+		return countPrefix(rep.Reports(), "e1:1:failed:target refused by the agent: target-not-allowed") == 1
+	})
+	assert.Equal(t, 1, countPrefix(p.Calls(), "Apply:e1:1"))
+}
+
+// effectID is the id in an EffectRequest's effect document.
+func effectID(t *testing.T, er *proto.EffectRequest) string {
+	t.Helper()
+	var doc struct {
+		ID string `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(er.GetEffectDocument(), &doc))
+	return doc.ID
 }
 
 // TestRuntime_ReconcileIntervalChange: the reconcile timer runs every reconcile_interval
