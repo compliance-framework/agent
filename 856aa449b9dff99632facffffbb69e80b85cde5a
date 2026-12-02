@@ -1,0 +1,2 @@
+lisa-addressed:
+#170 thread PRRT_kwDONKnom86-18XY (part 1): execFor runs checkTarget (current registry + manifest) before calling the plugin; refused -> report failed 'target refused by the agent: <reason>', no plugin call, no retry; entry kept in store (held digest). Test TestRuntime_FetchedEffectsAreTargetChecked.
