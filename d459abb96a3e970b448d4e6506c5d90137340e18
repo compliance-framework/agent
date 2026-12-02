@@ -1,0 +1,2 @@
+lisa-addressed:
+#167 thread PRRT_kwDONKnom86-17ib: restart backoff kept on supervised (delay, upSince) across crashes; reset to base after RestartMax up; TestSupervisor_RestartBackoffAcrossCrashes.
