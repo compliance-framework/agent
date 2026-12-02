@@ -1,0 +1,2 @@
+lisa-addressed:
+#175 thread PRRT_kwDONKnom86-188u: fail-open goes through the queue (applyOnStale enqueues; execFor -> failOpenStep clears once, then skips Apply; no report/retry); failedOpen map non-nil = fail-open in effect (guarded by failedOpenMu, so no race with recovery); Reconcile + ListEffects skip failingOpen entries. fail-closed unchanged (held Question not answered). Test TestRuntime_OnStaleFailOpenHoldsWhileStale.
