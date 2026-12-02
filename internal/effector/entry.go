@@ -20,6 +20,8 @@ type Entry struct {
 	Effect sdktypes.Effect
 	// Doc is the effect object as JSON, passed to plugins as EffectRequest.effect_document.
 	Doc json.RawMessage
+
+	seq uint64 // store sequence when stored, to keep deliveries that race a full fetch
 }
 
 // ID is the effect ID.
@@ -80,4 +82,14 @@ func ParseEntry(doc json.RawMessage) (*Entry, error) {
 		return nil, fmt.Errorf("effect %s has no action.effector-action", e.ID)
 	}
 	return &Entry{Effect: e, Doc: append(json.RawMessage(nil), doc...)}, nil
+}
+
+// EntryFromEffect builds an entry from a parsed effect, for API clients that can't return
+// the raw document (the raw document is preferred: see ParseEntry).
+func EntryFromEffect(e sdktypes.Effect) (*Entry, error) {
+	doc, err := json.Marshal(e)
+	if err != nil {
+		return nil, err
+	}
+	return &Entry{Effect: e, Doc: doc}, nil
 }

@@ -1,0 +1,271 @@
+package effector
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/compliance-framework/api/sdk"
+	sdktypes "github.com/compliance-framework/api/sdk/types"
+	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeAPI follows wire-interface.md and the sdk's shapes for the agent effector routes.
+type fakeAPI struct {
+	t      *testing.T
+	signer *testSigner
+
+	mu           sync.Mutex
+	effects      []map[string]any // what GET /api/agent/effects returns
+	registration map[string]any
+	resync       bool
+}
+
+func (f *fakeAPI) handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /api/auth/agent/token", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "token_type": "Bearer", "expires_in": 3600})
+	})
+	mux.HandleFunc("PUT /api/agent/instances/{id}/effector", func(w http.ResponseWriter, r *http.Request) {
+		f.checkAuth(r)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		f.mu.Lock()
+		f.registration = body
+		f.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"revision":      3,
+			"delivery-keys": []any{map[string]any{"kid": "k1", "alg": "Ed25519", "public-key": f.signer.key("k1").PublicKey, "status": "current"}},
+		}})
+	})
+	mux.HandleFunc("GET /api/agent/effects", func(w http.ResponseWriter, r *http.Request) {
+		f.checkAuth(r)
+		f.mu.Lock()
+		all := append([]map[string]any(nil), f.effects...)
+		f.mu.Unlock()
+		// Two pages: one effect on the first, the rest on the second.
+		page, next := all, ""
+		if r.URL.Query().Get("cursor") == "" && len(all) > 1 {
+			page, next = all[:1], "c1"
+		} else if r.URL.Query().Get("cursor") == "c1" {
+			page = all[1:]
+		}
+		meta := map[string]any{}
+		if next != "" {
+			meta["next-cursor"] = next
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": page, "meta": meta})
+	})
+	mux.HandleFunc("POST /api/agent/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		resync := f.resync
+		f.resync = false
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"effector": map[string]any{
+			"resync":        resync,
+			"delivery_keys": []any{map[string]any{"kid": "k1", "alg": "Ed25519", "public_key": f.signer.key("k1").PublicKey, "status": "current"}},
+		}})
+	})
+	return mux
+}
+
+func (f *fakeAPI) checkAuth(r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get(sdktypes.EffectorProtocolHeader) != "1" {
+		f.t.Errorf("%s %s: auth %q protocol %q", r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get(sdktypes.EffectorProtocolHeader))
+	}
+}
+
+func apiEffect(id string, gen, applied int64, transition, state string) map[string]any {
+	e := map[string]any{
+		"id": id, "generation": gen, "transition": transition, "state": state,
+		"rule":       map[string]any{"id": "r1", "name": "Rule", "kind": "state"},
+		"action":     map[string]any{"rule-action-id": "ra1", "effector-action": "notify-platform", "effect": "notify"},
+		"target":     map[string]any{"identity": "slack-channel:#platform-a", "scheme": "slack-channel", "value": "#platform-a"},
+		"trigger":    map[string]any{"source": "evidence", "subjects": []any{}, "event": nil},
+		"exceptions": []any{},
+	}
+	if applied > 0 {
+		e["applied"] = map[string]any{"generation": applied, "status": "applied", "refs": map[string]any{"ts": "1.2"}}
+	}
+	return e
+}
+
+// newAPIRuntime returns a runtime (not started) whose API is the sdk's effector client on f.
+func newAPIRuntime(t *testing.T, p *fakePlugin, f *fakeAPI, opts Options) (*Runtime, *sdk.Client) {
+	t.Helper()
+	srv := httptest.NewServer(f.handler())
+	t.Cleanup(srv.Close)
+	client := sdk.NewClient(srv.Client(), &sdk.Config{BaseURL: srv.URL, AgentAuth: &sdk.AgentAuthConfig{
+		ClientID: "123e4567-e89b-12d3-a456-426614174000", ClientSecret: "s",
+	}})
+	opts.Launcher = &fakeLauncher{plugin: p}
+	opts.API = func() API { return client.Effector }
+	opts.InstanceID = uuid.MustParse("7d3f7a4e-8a68-4f57-9a8f-3b8f0b9d6c11")
+	opts.BootstrapRetryBase = 10 * time.Millisecond
+	r := New(opts)
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	return r, client
+}
+
+// TestRuntime_RegisterFetchHeartbeat covers registration, the paged startup fetch, a signed
+// delivery through the listener with the registered keys, the heartbeat block and a resync.
+func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	f.effects = []map[string]any{
+		apiEffect("e-behind", 2, 1, "updated", "active"),
+		apiEffect("e-current", 1, 1, "activated", "active"),
+		apiEffect("e-cleared", 3, 2, "cleared", "inactive"),
+	}
+	r, client := newAPIRuntime(t, &fakePlugin{}, f, Options{})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+
+	// Registration: base URL, actions with the plugin's schemes and default on-clear, no config.
+	f.mu.Lock()
+	reg, _ := json.Marshal(f.registration)
+	f.mu.Unlock()
+	for _, want := range []string{`"base-url":"https://agent.example.test"`, `"name":"notify-platform"`, `"on-clear":"resolve"`,
+		`"target-schemes":[{"name":"slack-channel"`, `"include":["slack-channel:#platform-*"]`, `"rule-kinds":["state","event"]`, `"plugin":"slack"`} {
+		assert.Contains(t, string(reg), want)
+	}
+	assert.NotContains(t, string(reg), "template", "action config is never sent")
+	assert.Equal(t, int64(3), r.Revision())
+	assert.True(t, r.Verifier().HasKeys())
+	assert.False(t, r.LastContact().IsZero())
+
+	// Startup fetch, both pages.
+	assert.Equal(t, 3, r.Store().Len())
+	held, _ := r.Store().Get("e-behind")
+	assert.True(t, held.Behind())
+
+	// A delivery signed with the registered key, through the listener.
+	now := time.Now().Unix()
+	raw, _ := json.Marshal(map[string]any{"type": "effect.apply", "effect": apiEffect("e-new", 1, 0, "activated", "active")})
+	req, _ := http.NewRequest(http.MethodPost, "http://"+r.ListenAddr()+"/v1/webhook", bytes.NewReader(raw))
+	req.Header.Set(HeaderWebhookID, "dlv-1")
+	req.Header.Set(HeaderWebhookTimestamp, strconv.FormatInt(now, 10))
+	req.Header.Set(HeaderWebhookSignature, f.signer.sign("dlv-1", now, raw))
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
+	assert.Equal(t, 4, r.Store().Len())
+
+	// Heartbeat block, then a resync that drops e-current and adds e-resync.
+	block := r.HeartbeatBlock()
+	require.NotNil(t, block)
+	assert.Equal(t, int64(3), block.RegistrationRevision)
+	assert.Equal(t, r.Store().HeldDigest(), block.HeldDigest)
+	f.mu.Lock()
+	f.effects = []map[string]any{apiEffect("e-behind", 2, 2, "updated", "active"), apiEffect("e-new", 1, 1, "activated", "active"), apiEffect("e-resync", 1, 0, "activated", "active")}
+	f.resync = true
+	f.mu.Unlock()
+	hb, err := client.Heartbeat.Send(t.Context(), sdktypes.Heartbeat{UUID: uuid.New(), CreatedAt: time.Now(), Effector: block})
+	require.NoError(t, err)
+	r.HandleHeartbeat(hb)
+	waitUntil(t, "resync", func() bool { _, ok := r.Store().Get("e-resync"); return ok })
+	_, ok := r.Store().Get("e-current")
+	assert.False(t, ok, "resync dropped an effect the API no longer holds")
+}
+
+// rawAPI is an in-process API with a raw effects list that blocks until released.
+type rawAPI struct {
+	release chan struct{}
+	docs    []json.RawMessage
+}
+
+func (f *rawAPI) Register(context.Context, uuid.UUID, sdktypes.EffectorRegistration) (*sdktypes.EffectorRegistrationResult, error) {
+	return &sdktypes.EffectorRegistrationResult{Revision: 1}, nil
+}
+
+func (f *rawAPI) ListAllEffects(context.Context, string, string) ([]sdktypes.Effect, error) {
+	return nil, errors.New("the raw list must be used")
+}
+
+func (f *rawAPI) ListAllEffectsRaw(ctx context.Context, _, _ string) ([]json.RawMessage, error) {
+	select {
+	case <-f.release:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	return f.docs, nil
+}
+
+func (f *rawAPI) ReportStatus(context.Context, string, sdktypes.EffectStatusReport) error {
+	return nil
+}
+
+// TestRuntime_HeartbeatWaitsForFetchAndFetchKeepsRawDocuments: no heartbeat block before
+// the startup fetch (an empty held set would ask for a resync); fetched documents are kept
+// as the API sent them (fields the SDK doesn't know survive).
+func TestRuntime_HeartbeatWaitsForFetchAndFetchKeepsRawDocuments(t *testing.T) {
+	doc := `{"id":"e1","generation":1,"transition":"activated","state":"active","future-field":[1,2],` +
+		`"rule":{"id":"r","name":"R","kind":"state"},"action":{"effector-action":"notify-platform","effect":"notify","max-repeats":3},` +
+		`"target":{"identity":"slack-channel:#platform-a"},"trigger":{"subjects":[]},"applied":{"generation":1,"status":"applied"}}`
+	api := &rawAPI{release: make(chan struct{}), docs: []json.RawMessage{json.RawMessage(doc)}}
+	r := New(Options{Launcher: &fakeLauncher{plugin: &fakePlugin{}}, API: func() API { return api },
+		SkipListenerForTests: true, BootstrapRetryBase: 10 * time.Millisecond})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	time.Sleep(30 * time.Millisecond)
+	assert.Nil(t, r.HeartbeatBlock(), "no block before the startup fetch")
+	assert.False(t, r.Ready())
+
+	close(api.release)
+	waitUntil(t, "ready", r.Ready)
+	block := r.HeartbeatBlock()
+	require.NotNil(t, block)
+	assert.Equal(t, r.Store().HeldDigest(), block.HeldDigest)
+	held, _ := r.Store().Get("e1")
+	assert.Equal(t, doc, string(held.Doc))
+}
+
+func TestSDKAPI_ListAllEffectsRaw(t *testing.T) {
+	pages := map[string]string{
+		"":   `{"data":[{"id":"a","x-new":1}],"meta":{"next-cursor":"c1"}}`,
+		"c1": `{"data":[{"id":"b"}],"meta":{}}`,
+		"c2": `{"data":[],"meta":{"next-cursor":"c2"}}`,
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/agent/effects" || r.URL.Query().Get("state") == "broken" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		cursor := r.URL.Query().Get("cursor")
+		if r.URL.Query().Get("plugin") == "loop" && cursor == "" {
+			cursor = "c2"
+		}
+		_, _ = w.Write([]byte(pages[cursor]))
+	}))
+	defer srv.Close()
+	api := NewSDKAPI(nil, func(ctx context.Context, method, path string, _ io.Reader) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, srv.URL+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		return http.DefaultClient.Do(req)
+	}).(RawEffectLister)
+	docs, err := api.ListAllEffectsRaw(t.Context(), "", "")
+	require.NoError(t, err)
+	require.Len(t, docs, 2)
+	assert.JSONEq(t, `{"id":"a","x-new":1}`, string(docs[0]))
+	assert.JSONEq(t, `{"id":"b"}`, string(docs[1]))
+
+	_, err = api.ListAllEffectsRaw(t.Context(), "loop", "")
+	assert.ErrorContains(t, err, "repeated cursor")
+	_, err = api.ListAllEffectsRaw(t.Context(), "", "broken")
+	var statusErr *sdk.APIStatusError
+	assert.ErrorAs(t, err, &statusErr)
+}

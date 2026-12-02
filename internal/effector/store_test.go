@@ -29,6 +29,39 @@ func TestStore_OfferKeepsTheNewestGeneration(t *testing.T) {
 	assert.Len(t, s.Filter(nil), 2)
 }
 
+func TestStore_ReplaceKeepsRacingDeliveriesAndDigest(t *testing.T) {
+	s := NewStore()
+	s.Offer(effectDoc("a", 1, "activated", "active", "x:y"))
+	s.Offer(effectDoc("gone", 1, "activated", "active", "x:y"))
+	mark := s.Mark()
+	s.Offer(effectDoc("b", 5, "activated", "active", "x:y")) // delivered during the fetch
+	changed := s.Replace([]*Entry{
+		effectDoc("a", 2, "updated", "active", "x:y"),
+		effectDoc("b", 4, "activated", "active", "x:y"),
+		effectDoc("c", 1, "activated", "active", "x:y"),
+	}, mark)
+	assert.Equal(t, int64(2), s.Generation("a"))
+	assert.Equal(t, int64(5), s.Generation("b"), "the racing delivery wins")
+	assert.Equal(t, int64(1), s.Generation("c"))
+	_, ok := s.Get("gone")
+	assert.False(t, ok, "an effect missing from the fetch is dropped")
+	var ids []string
+	for _, e := range changed {
+		ids = append(ids, e.ID())
+	}
+	assert.Equal(t, []string{"a", "c"}, ids)
+
+	want := HeldDigest(func(yield func(string, int64)) {
+		yield("a", 2)
+		yield("b", 5)
+		yield("c", 1)
+	})
+	assert.Equal(t, want, s.HeldDigest())
+	// Pinned vector: sha256("a 2\nb 5\nc 1\n"). The API's comparison must produce the same.
+	assert.Equal(t, "sha256:7b423cd736ec8fb0c21dd1f16d577b85986648ed3df0d7b785543dca39ab5945", want)
+	assert.Equal(t, "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", NewStore().HeldDigest(), "empty set")
+}
+
 func TestEntry_Method(t *testing.T) {
 	for _, tc := range []struct{ transition, state, want string }{
 		{"activated", "active", MethodApply}, {"updated", "active", MethodApply}, {"repeated", "active", MethodApply},
