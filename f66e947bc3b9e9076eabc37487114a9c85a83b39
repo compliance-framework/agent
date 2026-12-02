@@ -1,0 +1,2 @@
+lisa-addressed:
+#170 thread PRRT_kwDONKnom86-18XY (part 2): entriesFor filters out entries checkTarget refuses (store lock not held while checking); ListEffects test covers a held excluded effect.
