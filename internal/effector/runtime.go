@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
-	"regexp"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -57,7 +56,7 @@ type Runtime struct {
 
 	ready    atomic.Bool
 	closing  atomic.Bool
-	patterns sync.Map // value_pattern -> *regexp.Regexp (nil when it doesn't compile)
+	patterns sync.Map // value_pattern -> *targets.ValuePattern (nil when it doesn't compile)
 	bg       sync.WaitGroup
 }
 
@@ -234,11 +233,8 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	if !ok {
 		return DeliveryOutcome{http.StatusGone, "unknown-action"}
 	}
-	if !a.Allows(e.Effect.Target.Identity) {
-		return DeliveryOutcome{http.StatusForbidden, "target-not-allowed"}
-	}
-	if !r.targetValueValid(a, e.Effect.Target.Identity) {
-		return DeliveryOutcome{http.StatusForbidden, "target-value-invalid"}
+	if reason := r.checkTarget(a, e); reason != "" {
+		return DeliveryOutcome{http.StatusForbidden, reason}
 	}
 	if !r.sup.Ready(a.Plugin) {
 		return DeliveryOutcome{http.StatusServiceUnavailable, "plugin-unavailable"}
@@ -249,17 +245,45 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	return DeliveryOutcome{Status: http.StatusAccepted}
 }
 
+// Reasons checkTarget refuses an effect's target for (403 to a delivery).
+const (
+	reasonTargetMismatch     = "target-mismatch"
+	reasonTargetNotAllowed   = "target-not-allowed"
+	reasonTargetValueInvalid = "target-value-invalid"
+)
+
+// checkTarget returns why e's target is refused for action a under the current config and
+// manifest, or "" when it is allowed. Plugins act on target.scheme and target.value, so
+// both must be empty or equal to the parsed identity; the identity must be in the action's
+// targets, and its value must match its scheme's value_pattern. Every path that hands an
+// effect to a plugin checks it, so a compromised or misconfigured API can't make the agent
+// act outside what its operator wrote.
+func (r *Runtime) checkTarget(a *ActionSpec, e *Entry) string {
+	t := e.Effect.Target
+	id, err := targets.ParseIdentity(t.Identity)
+	if err != nil {
+		return reasonTargetNotAllowed
+	}
+	if (t.Scheme != "" && t.Scheme != id.Scheme) || (t.Value != "" && t.Value != id.Value) {
+		return reasonTargetMismatch
+	}
+	if !a.Allows(t.Identity) {
+		return reasonTargetNotAllowed
+	}
+	if !r.targetValueValid(a, id) {
+		return reasonTargetValueInvalid
+	}
+	return ""
+}
+
 // targetValueValid checks the target's value against the value_pattern of its scheme in the
-// plugin's manifest. Without a manifest (never described) it can't check and allows it; a
-// scheme the capability doesn't declare, or a pattern that doesn't compile, rejects it.
-func (r *Runtime) targetValueValid(a *ActionSpec, identity string) bool {
+// plugin's manifest, anchored as the API matches it. Without a manifest (never described)
+// it can't check and allows it; a scheme the capability doesn't declare, or a pattern that
+// doesn't compile, rejects it.
+func (r *Runtime) targetValueValid(a *ActionSpec, id targets.Identity) bool {
 	manifest := r.sup.Manifest(a.Plugin)
 	if manifest == nil {
 		return true
-	}
-	id, err := targets.ParseIdentity(identity)
-	if err != nil {
-		return false
 	}
 	for _, ts := range CapabilityFor(manifest, a.Effect).GetTargetSchemes() {
 		if ts.GetName() != id.Scheme {
@@ -268,22 +292,23 @@ func (r *Runtime) targetValueValid(a *ActionSpec, identity string) bool {
 		if ts.GetValuePattern() == "" {
 			return true
 		}
-		re := r.pattern(ts.GetValuePattern())
-		return re != nil && re.MatchString(id.Value)
+		vp := r.valuePattern(ts.GetValuePattern())
+		return vp != nil && vp.MatchValue(id.Value)
 	}
 	return false
 }
 
-func (r *Runtime) pattern(p string) *regexp.Regexp {
-	if v, ok := r.patterns.Load(p); ok {
-		return v.(*regexp.Regexp)
+// valuePattern compiles (once) a scheme's value_pattern with the API's anchored grammar.
+func (r *Runtime) valuePattern(expr string) *targets.ValuePattern {
+	if v, ok := r.patterns.Load(expr); ok {
+		return v.(*targets.ValuePattern)
 	}
-	re, err := regexp.Compile(p)
+	vp, err := targets.CompileValuePattern(expr)
 	if err != nil {
-		re = nil
+		vp = nil
 	}
-	r.patterns.Store(p, re)
-	return re
+	r.patterns.Store(expr, vp)
+	return vp
 }
 
 // String describes the runtime for logs.

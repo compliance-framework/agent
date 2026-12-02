@@ -1,6 +1,7 @@
 package effector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,8 @@ import (
 
 // fakePlugin is an in-process effector plugin that records calls.
 type fakePlugin struct {
+	valuePattern string // the slack-channel value_pattern ("": ^#[a-z0-9_-]+$)
+
 	mu       sync.Mutex
 	calls    []string // "Method:effectID:generation" or "Method"
 	helper   ef.HelperServer
@@ -42,7 +45,7 @@ func (p *fakePlugin) Describe(context.Context) (*proto.Manifest, error) {
 		Effect:         "notify",
 		DefaultOnClear: "resolve",
 		RuleKinds:      []string{"state", "event"},
-		TargetSchemes:  []*proto.TargetScheme{{Name: "slack-channel", ValuePattern: "^#[a-z0-9_-]+$"}},
+		TargetSchemes:  []*proto.TargetScheme{{Name: "slack-channel", ValuePattern: cmp.Or(p.valuePattern, "^#[a-z0-9_-]+$")}},
 	}}}, nil
 }
 

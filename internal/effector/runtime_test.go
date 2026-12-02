@@ -2,6 +2,7 @@ package effector
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"testing"
 	"time"
@@ -45,19 +46,50 @@ func TestRuntime_AcceptOutcomes(t *testing.T) {
 		// Allowed by the glob #platform-*, but the plugin's value pattern is ^#[a-z0-9_-]+$.
 		{"value outside the scheme's pattern", effectDoc("e5", 1, "activated", "active", "slack-channel:#platform-A.b"), http.StatusForbidden, "target-value-invalid"},
 		{"unknown action", unknown, http.StatusGone, "unknown-action"},
+		// Plugins act on target.scheme/target.value: both must agree with the identity.
+		{"value differs from the identity", withTarget(effectDoc("e8", 1, "activated", "active", "slack-channel:#platform-a"), "slack-channel", "#platform-exec"), http.StatusForbidden, "target-mismatch"},
+		{"scheme differs from the identity", withTarget(effectDoc("e9", 1, "activated", "active", "slack-channel:#platform-a"), "github-repo", "#platform-a"), http.StatusForbidden, "target-mismatch"},
+		{"scheme and value agree", withTarget(effectDoc("e10", 1, "activated", "active", "slack-channel:#platform-a"), "slack-channel", "#platform-a"), http.StatusAccepted, ""},
 	}
 	for _, tc := range cases {
 		got := r.Accept(tc.e)
 		assert.Equal(t, DeliveryOutcome{tc.status, tc.reason}, got, tc.name)
 	}
 	assert.Equal(t, int64(2), r.Store().Generation("e1"))
-	assert.Equal(t, 1, r.Store().Len())
+	assert.Equal(t, 2, r.Store().Len())
 
 	r.sup.Stop("slack")
 	assert.Equal(t, http.StatusServiceUnavailable, r.Accept(effectDoc("e6", 1, "activated", "active", "slack-channel:#platform-a")).Status)
 	r.Shutdown(t.Context())
 	assert.Equal(t, DeliveryOutcome{http.StatusServiceUnavailable, "shutting-down"}, r.Accept(effectDoc("e7", 1, "activated", "active", "slack-channel:#platform-a")))
 	assert.False(t, r.Ready())
+}
+
+// TestRuntime_ValuePatternAnchored: a value_pattern written without anchors still has to
+// match the whole value, as the API matches it.
+func TestRuntime_ValuePatternAnchored(t *testing.T) {
+	r, _ := newTestRuntime(t, &fakePlugin{valuePattern: "#[a-z-]+"})
+	assert.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-ok")))
+	assert.Equal(t, DeliveryOutcome{http.StatusForbidden, "target-value-invalid"}, r.Accept(effectDoc("e2", 1, "activated", "active", "slack-channel:#platform-ok.evil")))
+}
+
+// withTarget sets target.scheme and target.value in e's document.
+func withTarget(e *Entry, scheme, value string) *Entry {
+	var doc map[string]any
+	if err := json.Unmarshal(e.Doc, &doc); err != nil {
+		panic(err)
+	}
+	target := doc["target"].(map[string]any)
+	target["scheme"], target["value"] = scheme, value
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		panic(err)
+	}
+	out, err := ParseEntry(raw)
+	if err != nil {
+		panic(err)
+	}
+	return out
 }
 
 func TestRuntime_StartFailsOnInvalidAction(t *testing.T) {
