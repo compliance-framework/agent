@@ -48,6 +48,10 @@ func sortedActions(actions map[string]*ActionSpec) []*ActionSpec {
 	return out
 }
 
+func sortedKeys[V any](m map[string]V) []string {
+	return slices.Sorted(maps.Keys(m))
+}
+
 // nopHelper is the EffectorHelper for a plugin configured without a runtime behind it: it
 // holds no effects and drops reports. Observe and GetContext are not in phase 1.
 type nopHelper struct{}
