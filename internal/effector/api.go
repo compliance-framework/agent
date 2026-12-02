@@ -50,8 +50,8 @@ type apiState struct {
 	revision  atomic.Int64
 	resyncing atomic.Bool
 	stale     atomic.Bool
-	// failedOpen are the effects (ID -> generation) cleared by on_stale: fail-open, to
-	// re-apply when API contact comes back.
+	// failedOpen is non-nil while on_stale: fail-open is in effect: the effects (ID ->
+	// generation) it cleared or held back, to re-queue when API contact comes back.
 	failedOpenMu sync.Mutex
 	failedOpen   map[string]int64
 }

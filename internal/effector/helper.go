@@ -34,6 +34,9 @@ func (h *helper) ListEffects(_ context.Context, req *proto.ListEffectsRequest) (
 			continue
 		}
 		a, _ := reg.Action(e.Action())
+		if h.r.failingOpen(a, e) {
+			continue // cleared by on_stale: fail-open until API contact is back
+		}
 		er, err := h.r.effectRequest(a, e)
 		if err != nil {
 			// Invalid rule params: the effect is reported failed, and the plugin never

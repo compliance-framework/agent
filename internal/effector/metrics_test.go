@@ -1,14 +1,18 @@
 package effector
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/pkg/agentconfig"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -71,6 +75,55 @@ func TestRuntime_OnStaleFailOpen(t *testing.T) {
 	assert.Equal(t, 1, countPrefix(p.Calls(), "Clear:e1:1"), "on_stale applies once")
 	r.Contacted() // API contact restored
 	waitUntil(t, "re-applied", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 1 })
+}
+
+// TestRuntime_OnStaleFailOpenHoldsWhileStale: while the agent stays stale, nothing undoes
+// fail-open: a failing effect's retries stop, a redelivery isn't applied, and reconcile ticks
+// leave the cleared effects out. Once contact is back the current generations are applied.
+func TestRuntime_OnStaleFailOpenHoldsWhileStale(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	f.effects = []map[string]any{apiEffect("e1", 1, 1, "activated", "active"), apiEffect("e2", 1, 0, "activated", "active")}
+	var failing atomic.Bool
+	failing.Store(true)
+	p := &fakePlugin{apply: func(_ context.Context, doc map[string]any) (*proto.Result, error) {
+		if doc["id"] == "e2" && failing.Load() {
+			return &proto.Result{Status: ef.StatusFailed, Message: "provider down"}, nil
+		}
+		return &proto.Result{Status: ef.StatusApplied}, nil
+	}}
+	// The recording reporter never contacts the API, so only the startup fetch counts.
+	r, _ := newAPIRuntime(t, p, f, Options{Reporter: &recordingReporter{}, StalenessCheckInterval: 10 * time.Millisecond,
+		RetryBase: 20 * time.Millisecond, RetryMax: 20 * time.Millisecond, SkipListenerForTests: true})
+	cfg := testConfig(t)
+	cfg.StaleAfter = 150 * time.Millisecond
+	cfg.Plugins["slack"].Actions["notify-platform"].OnStale = agentconfig.OnStaleFailOpen
+	require.NoError(t, r.Apply(t.Context(), cfg))
+	waitUntil(t, "ready", r.Ready)
+	waitUntil(t, "e2 retried", func() bool { return countPrefix(p.Calls(), "Apply:e2:1") >= 2 })
+	waitUntil(t, "fail-open clears", func() bool {
+		c := p.Calls()
+		return countPrefix(c, "Clear:e1:1") == 1 && countPrefix(c, "Clear:e2:1") == 1
+	})
+	require.True(t, r.apiState.stale.Load())
+
+	before := len(p.Calls())
+	require.Equal(t, 202, r.Accept(effectDoc("e1", 2, "updated", "active", "slack-channel:#platform-a")).Status)
+	for range 2 { // reconcile_interval ticks (the timer calls this)
+		r.Reconcile(t.Context(), "slack", true)
+	}
+	time.Sleep(60 * time.Millisecond) // past e2's retry backoff
+	while := p.Calls()[before:]
+	assert.Equal(t, 0, countPrefix(while, "Apply:"), "nothing applied while stale: %v", while)
+	assert.Equal(t, 0, countPrefix(while, "Clear:"), "each effect is cleared once: %v", while)
+	assert.Equal(t, 2, countPrefix(while, "Reconcile:0"), "reconcile leaves them out: %v", while)
+
+	failing.Store(false)
+	r.Contacted() // API contact restored
+	waitUntil(t, "re-applied", func() bool {
+		c := p.Calls()
+		return countPrefix(c, "Apply:e1:2") == 1 && countPrefix(c, "Apply:e2:1") >= 3
+	})
+	assert.Equal(t, 0, countPrefix(p.Calls(), "Apply:e1:1"), "the held generation is applied, not the cleared one")
 }
 
 // TestRuntime_OnStaleKeep: the default, keep, changes nothing.

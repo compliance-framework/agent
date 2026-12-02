@@ -37,6 +37,9 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 	byID := map[string]*Entry{}
 	for _, e := range entries {
 		a, _ := reg.Action(e.Action())
+		if r.failingOpen(a, e) {
+			continue // cleared by on_stale: fail-open until API contact is back
+		}
 		er, err := r.effectRequest(a, e)
 		if err != nil {
 			continue
