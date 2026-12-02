@@ -7,15 +7,23 @@ import (
 	"time"
 )
 
-// startServices starts what runs next to the plugins: the listener, which keeps running
-// through configuration changes (the effector block is locked).
+// startServices starts what runs next to the plugins: the listener (it keeps running
+// through configuration changes: the effector block is locked) and, with an API, the
+// staleness watcher.
 func (r *Runtime) startServices(cfg *Config) error {
 	if !r.opts.SkipListenerForTests {
-		rc := &Receiver{Deliveries: r, Verifier: r.verifier, Logger: r.logger.Named("listener")}
+		rc := &Receiver{Deliveries: r, Verifier: r.verifier, Metrics: r.metrics, Logger: r.logger.Named("listener")}
 		if err := rc.Start(cfg); err != nil {
 			return fmt.Errorf("effector listener on %s: %w", cfg.Listen, err)
 		}
 		r.receiver = rc
+	}
+	if r.api() != nil {
+		r.bg.Add(1)
+		go func() {
+			defer r.bg.Done()
+			r.watchStaleness(r.ctx, cfg.StaleAfter)
+		}()
 	}
 	return nil
 }
@@ -123,6 +131,7 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 
 	r.cfg.Store(&applied)
 	r.registry.Store(NewRegistry(&applied))
+	r.updateHeld()
 	for _, name := range touched {
 		if rt := r.plugin(name); rt != nil {
 			rt.changing.Store(false)

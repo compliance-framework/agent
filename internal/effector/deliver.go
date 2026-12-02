@@ -47,7 +47,7 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 			r.report(e, failedResult(err.Error()))
 			return false
 		}
-		res := callEffect(ctx, client, rt.spec.Load(), e, req)
+		res := callEffect(ctx, client, rt.spec.Load(), e, req, r.metrics)
 		r.report(e, res)
 		return res.GetStatus() == ef.StatusFailed && !e.IsEvent()
 	}
@@ -82,7 +82,20 @@ func (r *Runtime) accepted(p *pendingReport) {
 	}
 	if isFinal(p.e, p.res.GetStatus()) {
 		r.store.Remove(p.e.ID(), p.e.Generation())
+		r.updateHeld()
 	}
+}
+
+// updateHeld refreshes the held-effects gauge.
+func (r *Runtime) updateHeld() {
+	counts := map[string]int{}
+	reg := r.registry.Load()
+	for _, e := range r.store.Filter(nil) {
+		if a, ok := reg.Action(e.Action()); ok {
+			counts[a.Plugin]++
+		}
+	}
+	r.forEachPlugin(func(name string, _ *pluginRT) { r.metrics.setHeld(name, counts[name]) })
 }
 
 // isFinal reports whether, after reporting status for e, the API no longer holds e
