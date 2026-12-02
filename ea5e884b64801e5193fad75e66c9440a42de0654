@@ -1,0 +1,2 @@
+lisa-addressed:
+#169 threads PRRT_kwDONKnom86-17_E + PRRT_kwDONKnom86-18CU: Runtime.checkTarget (target-mismatch when target.scheme/value set and differ from the parsed identity; allowlist; value_pattern via targets.CompileValuePattern/MatchValue, cached). Accept uses it. checkTarget is the one helper later used by execFor/entriesFor (#170/#174).
