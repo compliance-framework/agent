@@ -112,7 +112,7 @@ message ValidateActionResponse {
 message EffectRequest {
   string action = 1;                     // the effector action
   google.protobuf.Struct action_config = 2;
-  bytes effect_document = 3;             // the effect document from the API, as JSON
+  bytes effect_document = 3;             // the effect object (the value of "effect" in a delivery, not the whole webhook body), as JSON
   string on_clear = 4;                   // the action's on_clear (revert | resolve | none), or the capability's default_on_clear
   // The effective parameters: the schema's defaults, the operator's params.defaults, the
   // rule's params, then the operator's locked fields. Empty when the action takes none.

@@ -24,11 +24,10 @@ type fakeEffector struct {
 	config map[string]any
 }
 
+// effectDoc is the part of the effect object (EffectRequest.effect_document) the fake reads.
 type effectDoc struct {
-	Effect struct {
-		ID         string `json:"id"`
-		Generation uint64 `json:"generation"`
-	} `json:"effect"`
+	ID         string `json:"id"`
+	Generation uint64 `json:"generation"`
 }
 
 func (f *fakeEffector) state() (Helper, map[string]any) {
@@ -76,7 +75,7 @@ func (f *fakeEffector) Apply(ctx context.Context, req *proto.EffectRequest) (*pr
 	helper, _ := f.state()
 	go func() {
 		refs, _ := structpb.NewStruct(map[string]any{"ts": "1764500000.000100"})
-		_ = helper.ReportStatus(context.Background(), doc.Effect.ID, doc.Effect.Generation, &proto.Result{
+		_ = helper.ReportStatus(context.Background(), doc.ID, doc.Generation, &proto.Result{
 			Status: StatusApplied,
 			Links:  []*proto.Link{{Rel: "message", Href: "https://slack.example/m/1"}},
 			Refs:   refs,
@@ -202,7 +201,7 @@ func TestEffectorPluginRoundTrip(t *testing.T) {
 	result, err := c.Apply(ctx, &proto.EffectRequest{
 		Action:         "notify-ops",
 		ActionConfig:   mustStruct(t, map[string]any{"template": "short"}),
-		EffectDocument: []byte(`{"type":"effect.apply","effect":{"id":"eff_1","generation":42}}`),
+		EffectDocument: []byte(`{"id":"eff_1","generation":42,"action":{"effector-action":"notify-ops"}}`),
 	})
 	require.NoError(t, err)
 	assert.Equal(t, StatusInProgress, result.GetStatus())

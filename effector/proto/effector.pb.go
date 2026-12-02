@@ -619,7 +619,7 @@ type EffectRequest struct {
 	state          protoimpl.MessageState `protogen:"open.v1"`
 	Action         string                 `protobuf:"bytes,1,opt,name=action,proto3" json:"action,omitempty"` // the effector action
 	ActionConfig   *structpb.Struct       `protobuf:"bytes,2,opt,name=action_config,json=actionConfig,proto3" json:"action_config,omitempty"`
-	EffectDocument []byte                 `protobuf:"bytes,3,opt,name=effect_document,json=effectDocument,proto3" json:"effect_document,omitempty"` // the effect document from the API, as JSON
+	EffectDocument []byte                 `protobuf:"bytes,3,opt,name=effect_document,json=effectDocument,proto3" json:"effect_document,omitempty"` // the effect object (the value of "effect" in a delivery, not the whole webhook body), as JSON
 	OnClear        string                 `protobuf:"bytes,4,opt,name=on_clear,json=onClear,proto3" json:"on_clear,omitempty"`                      // the action's on_clear (revert | resolve | none), or the capability's default_on_clear
 	// The effective parameters: the schema's defaults, the operator's params.defaults, the
 	// rule's params, then the operator's locked fields. Empty when the action takes none.
