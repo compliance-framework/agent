@@ -11,6 +11,7 @@ import (
 
 	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/pkg/agentconfig"
+	"github.com/compliance-framework/api/sdk"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
 )
@@ -54,6 +55,56 @@ func (r *Runtime) api() API {
 		return nil
 	}
 	return r.opts.API()
+}
+
+// apiReporter forwards results to PUT /api/agent/effects/{id}/status.
+type apiReporter struct {
+	r *Runtime
+}
+
+// Report sends one result once; the runtime's outbox retries failures. A 409 (the API has a
+// higher generation) and a 404 (the effect is gone) yield ErrStaleReport, any other 4xx but
+// 429 ErrReportRejected.
+func (rep apiReporter) Report(ctx context.Context, effectID string, generation int64, res *proto.Result) error {
+	client := rep.r.api()
+	if client == nil {
+		return errors.New("no API client")
+	}
+	cctx, cancel := context.WithTimeout(ctx, apiCallTimeout)
+	defer cancel()
+	err := client.ReportStatus(cctx, effectID, StatusReport(generation, res, time.Now().UTC()))
+	switch {
+	case err == nil:
+		rep.r.Contacted()
+		return nil
+	case errors.Is(err, sdk.ErrEffectGenerationConflict), errors.Is(err, sdk.ErrEffectNotFound):
+		rep.r.Contacted()
+		return fmt.Errorf("%w: %w", ErrStaleReport, err)
+	}
+	var apiErr *sdk.APIStatusError
+	if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != 429 {
+		rep.r.Contacted()
+		return fmt.Errorf("%w: %w", ErrReportRejected, err)
+	}
+	return err
+}
+
+// StatusReport converts a plugin Result into the status route's body. Empty links keep the
+// stored links; refs are passed through (a null value removes a key).
+func StatusReport(generation int64, res *proto.Result, observedAt time.Time) sdktypes.EffectStatusReport {
+	report := sdktypes.EffectStatusReport{
+		Generation: generation,
+		Status:     res.GetStatus(),
+		Message:    res.GetMessage(),
+		ObservedAt: observedAt,
+	}
+	for _, l := range res.GetLinks() {
+		report.Links = append(report.Links, sdktypes.EffectLink{Rel: l.GetRel(), Href: l.GetHref(), Title: l.GetTitle()})
+	}
+	if res.GetRefs() != nil {
+		report.Refs = res.GetRefs().AsMap()
+	}
+	return report
 }
 
 // Registration builds the registration body from the config and the plugins' manifests.

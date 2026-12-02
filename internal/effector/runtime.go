@@ -2,6 +2,7 @@ package effector
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -22,11 +23,16 @@ type Reporter interface {
 	Report(ctx context.Context, effectID string, generation int64, result *proto.Result) error
 }
 
+// ErrStaleReport is returned (wrapped) by a Reporter when the API already has a status for a
+// higher generation, or no longer has the effect; the runtime drops the report.
+var ErrStaleReport = errors.New("effector: status report for an older generation")
+
 // Options configure a Runtime.
 type Options struct {
 	Logger   hclog.Logger
 	Launcher Launcher
-	// Reporter receives every Result (nil: results are only logged).
+	// Reporter receives every Result (nil: the API's status route when API is set, else
+	// results are only logged).
 	Reporter Reporter
 
 	// API returns the API client (nil: run without the API: no registration, fetch,
@@ -37,6 +43,8 @@ type Options struct {
 
 	// Test seams (zero: defaults).
 	RetryBase, RetryMax     time.Duration
+	ReportRetryBase         time.Duration
+	ReportRetryMax          time.Duration
 	DrainTimeoutOverride    time.Duration
 	RestartBase, RestartMax time.Duration
 	CheckInterval           time.Duration
@@ -80,6 +88,7 @@ type Runtime struct {
 	ready       atomic.Bool
 	fetched     atomic.Bool // the startup fetch finished (or there is no API)
 	closing     atomic.Bool
+	outbox      atomic.Pointer[outbox]
 	patterns    sync.Map     // value_pattern -> *regexp.Regexp (nil when it doesn't compile)
 	lastContact atomic.Int64 // unix nanoseconds of the last successful API call
 	bg          sync.WaitGroup
@@ -102,9 +111,13 @@ func New(opts Options) *Runtime {
 		plugins:  map[string]*pluginRT{},
 		verifier: &Verifier{},
 	}
+	if opts.Reporter == nil && opts.API != nil {
+		r.opts.Reporter = apiReporter{r: r}
+	}
 	r.sup = &Supervisor{
 		Launcher:      opts.Launcher,
 		Logger:        opts.Logger,
+		Helper:        r.helperFor,
 		RestartBase:   opts.RestartBase,
 		RestartMax:    opts.RestartMax,
 		CheckInterval: opts.CheckInterval,
@@ -169,6 +182,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.closing.Store(false)
 	r.fetched.Store(false)
+	r.outbox.Store(newOutbox(r, r.ctx))
 	for _, name := range sortedKeys(cfg.Plugins) {
 		if err := r.startPlugin(ctx, cfg.Plugins[name], true); err != nil {
 			r.stopAllLocked(ctx)
@@ -273,6 +287,9 @@ func (r *Runtime) Shutdown(ctx context.Context) {
 	r.stopAllLocked(ctx)
 	r.stopServices(ctx)
 	r.cancel()
+	if o := r.outbox.Load(); o != nil {
+		o.close()
+	}
 	r.bg.Wait()
 	r.started.Store(false)
 	r.cfg.Store(nil)
