@@ -1,0 +1,247 @@
+package effector
+
+import (
+	"context"
+	"sync"
+	"time"
+)
+
+// Retry backoff for failed Apply and Clear results (plugin-runtime.md#retries).
+const (
+	DefaultRetryBase = 30 * time.Second
+	DefaultRetryMax  = time.Hour
+)
+
+// Task is one call to make for an effect: its current generation.
+type Task struct {
+	EffectID   string
+	Generation int64
+}
+
+// ExecFunc runs a task and reports whether it should be retried (a failed result for a
+// state effect).
+type ExecFunc func(ctx context.Context, t Task) (retry bool)
+
+// queue serializes calls per effect for one plugin:
+//   - one call at a time per effect;
+//   - newest generation wins: a newer generation replaces a queued older one, and one that
+//     arrives while an older one runs runs next;
+//   - across effects, up to max calls in parallel;
+//   - failed calls are retried with exponential backoff until they succeed or a newer
+//     generation replaces them;
+//   - calls hold gate for reading, so Reconcile (which takes it for writing) never runs
+//     while calls for the plugin are in flight, and vice versa.
+type queue struct {
+	exec      ExecFunc
+	gate      *sync.RWMutex
+	retryBase time.Duration
+	retryMax  time.Duration
+
+	mu      sync.Mutex
+	ctx     context.Context
+	max     int
+	paused  bool
+	stopped bool
+	running int
+	slots   map[string]*slot
+	ready   []string
+	changed chan struct{} // closed and replaced on every state change
+}
+
+type slot struct {
+	pending  *Task
+	running  *Task
+	queued   bool // in ready
+	timer    *time.Timer
+	retryGen int64
+	attempts int
+}
+
+func newQueue(ctx context.Context, max int, exec ExecFunc, gate *sync.RWMutex) *queue {
+	if max <= 0 {
+		max = 1
+	}
+	return &queue{
+		ctx:       ctx,
+		exec:      exec,
+		gate:      gate,
+		max:       max,
+		retryBase: DefaultRetryBase,
+		retryMax:  DefaultRetryMax,
+		slots:     map[string]*slot{},
+		changed:   make(chan struct{}),
+	}
+}
+
+// Enqueue queues t. An older generation than one queued or running is dropped; a newer one
+// replaces the queued one and cancels a pending retry.
+func (q *queue) Enqueue(t Task) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stopped {
+		return
+	}
+	s := q.slots[t.EffectID]
+	if s == nil {
+		s = &slot{}
+		q.slots[t.EffectID] = s
+	}
+	if (s.running != nil && s.running.Generation > t.Generation) || (s.pending != nil && s.pending.Generation > t.Generation) {
+		return
+	}
+	if s.timer != nil {
+		s.timer.Stop()
+		s.timer = nil
+	}
+	if s.retryGen != t.Generation {
+		s.retryGen, s.attempts = t.Generation, 0
+	}
+	tc := t
+	s.pending = &tc
+	if s.running == nil && !s.queued {
+		s.queued = true
+		q.ready = append(q.ready, t.EffectID)
+	}
+	q.dispatchLocked()
+	q.notifyLocked()
+}
+
+func (q *queue) dispatchLocked() {
+	for !q.paused && !q.stopped && q.running < q.max && len(q.ready) > 0 {
+		id := q.ready[0]
+		q.ready = q.ready[1:]
+		s := q.slots[id]
+		if s == nil {
+			continue
+		}
+		s.queued = false
+		if s.pending == nil || s.running != nil {
+			continue
+		}
+		t := *s.pending
+		s.pending = nil
+		s.running = &t
+		q.running++
+		go q.work(s, t)
+	}
+}
+
+func (q *queue) work(s *slot, t Task) {
+	q.gate.RLock()
+	retry := q.exec(q.ctx, t)
+	q.gate.RUnlock()
+
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.running--
+	s.running = nil
+	switch {
+	case s.pending != nil:
+		if !s.queued {
+			s.queued = true
+			q.ready = append(q.ready, t.EffectID)
+		}
+	case retry && !q.stopped:
+		if s.retryGen != t.Generation {
+			s.retryGen, s.attempts = t.Generation, 0
+		}
+		s.attempts++
+		delay := q.retryBase << (s.attempts - 1)
+		if delay > q.retryMax || delay <= 0 {
+			delay = q.retryMax
+		}
+		s.timer = time.AfterFunc(delay, func() { q.Enqueue(t) })
+	default:
+		if s.timer == nil {
+			delete(q.slots, t.EffectID)
+		}
+	}
+	q.dispatchLocked()
+	q.notifyLocked()
+}
+
+func (q *queue) notifyLocked() {
+	close(q.changed)
+	q.changed = make(chan struct{})
+}
+
+// Pause stops starting new calls; deliveries keep being queued.
+func (q *queue) Pause() {
+	q.mu.Lock()
+	q.paused = true
+	q.mu.Unlock()
+}
+
+// Resume starts processing queued calls again.
+func (q *queue) Resume() {
+	q.mu.Lock()
+	q.paused = false
+	q.dispatchLocked()
+	q.notifyLocked()
+	q.mu.Unlock()
+}
+
+// waitFor waits until cond holds (checked under the lock) or ctx is done.
+func (q *queue) waitFor(ctx context.Context, cond func() bool) bool {
+	for {
+		q.mu.Lock()
+		ok := cond()
+		ch := q.changed
+		q.mu.Unlock()
+		if ok {
+			return true
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// Drain waits until no call is in flight (queued calls stay queued while paused).
+func (q *queue) Drain(ctx context.Context) bool {
+	return q.waitFor(ctx, func() bool { return q.running == 0 })
+}
+
+// WaitIdle waits until no call is in flight or queued. Scheduled retries don't count.
+func (q *queue) WaitIdle(ctx context.Context) bool {
+	return q.waitFor(ctx, func() bool {
+		if q.running > 0 {
+			return false
+		}
+		for _, s := range q.slots {
+			if s.pending != nil {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+// Stop stops the queue: no new calls, retries cancelled. In-flight calls finish.
+func (q *queue) Stop() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.stopped = true
+	for _, s := range q.slots {
+		if s.timer != nil {
+			s.timer.Stop()
+			s.timer = nil
+		}
+	}
+	q.notifyLocked()
+}
+
+// Pending returns the queued (not running) tasks, for tests and diagnostics.
+func (q *queue) Pending() []Task {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	var out []Task
+	for _, s := range q.slots {
+		if s.pending != nil {
+			out = append(out, *s.pending)
+		}
+	}
+	return out
+}

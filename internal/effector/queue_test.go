@@ -1,0 +1,167 @@
+package effector
+
+import (
+	"context"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestQueue_NewestGenerationWinsAndPerEffectSerialization(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	var ran []Task
+	var concurrent, maxConcurrent atomic.Int32
+	q := newQueue(t.Context(), 4, func(_ context.Context, task Task) bool {
+		n := concurrent.Add(1)
+		defer concurrent.Add(-1)
+		for {
+			m := maxConcurrent.Load()
+			if n <= m || maxConcurrent.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		if task.Generation == 1 {
+			<-release
+		}
+		mu.Lock()
+		ran = append(ran, task)
+		mu.Unlock()
+		return false
+	}, &sync.RWMutex{})
+
+	q.Enqueue(Task{"e1", 1}) // starts running, blocks
+	waitUntil(t, "gen 1 running", func() bool { return concurrent.Load() == 1 })
+	q.Enqueue(Task{"e1", 2}) // queued behind the running one
+	q.Enqueue(Task{"e1", 3}) // replaces gen 2
+	q.Enqueue(Task{"e1", 2}) // older than queued: dropped
+	if got := q.Pending(); len(got) != 1 || got[0].Generation != 3 {
+		t.Fatalf("pending = %v, want only gen 3", got)
+	}
+	close(release)
+	if !q.WaitIdle(t.Context()) {
+		t.Fatal("not idle")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(ran) != 2 || ran[0].Generation != 1 || ran[1].Generation != 3 {
+		t.Fatalf("ran = %v, want gen 1 then 3", ran)
+	}
+	if maxConcurrent.Load() != 1 {
+		t.Fatalf("calls for one effect overlapped: %d", maxConcurrent.Load())
+	}
+}
+
+func TestQueue_ConcurrencyCap(t *testing.T) {
+	release := make(chan struct{})
+	var concurrent, maxConcurrent atomic.Int32
+	q := newQueue(t.Context(), 2, func(context.Context, Task) bool {
+		n := concurrent.Add(1)
+		for {
+			m := maxConcurrent.Load()
+			if n <= m || maxConcurrent.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		<-release
+		concurrent.Add(-1)
+		return false
+	}, &sync.RWMutex{})
+	for _, id := range []string{"a", "b", "c", "d", "e"} {
+		q.Enqueue(Task{id, 1})
+	}
+	waitUntil(t, "two running", func() bool { return concurrent.Load() == 2 })
+	time.Sleep(20 * time.Millisecond)
+	if concurrent.Load() != 2 {
+		t.Fatalf("running = %d, want the cap 2", concurrent.Load())
+	}
+	close(release)
+	q.WaitIdle(t.Context())
+	if maxConcurrent.Load() != 2 {
+		t.Fatalf("max concurrent = %d, want 2", maxConcurrent.Load())
+	}
+}
+
+func TestQueue_RetryWithBackoffUntilSuccessOrNewerGeneration(t *testing.T) {
+	var attempts atomic.Int32
+	var times []time.Time
+	var mu sync.Mutex
+	q := newQueue(t.Context(), 1, func(_ context.Context, task Task) bool {
+		mu.Lock()
+		times = append(times, time.Now())
+		mu.Unlock()
+		return attempts.Add(1) < 4 // fail three times
+	}, &sync.RWMutex{})
+	q.retryBase = 20 * time.Millisecond
+	q.retryMax = 50 * time.Millisecond
+	q.Enqueue(Task{"e1", 1})
+	waitUntil(t, "four attempts", func() bool { return attempts.Load() == 4 })
+	mu.Lock()
+	gaps := []time.Duration{times[1].Sub(times[0]), times[2].Sub(times[1]), times[3].Sub(times[2])}
+	mu.Unlock()
+	if gaps[0] < 20*time.Millisecond || gaps[1] < 40*time.Millisecond || gaps[2] < 50*time.Millisecond {
+		t.Fatalf("backoff gaps = %v, want >= 20ms, 40ms, 50ms (capped)", gaps)
+	}
+
+	// A newer generation replaces a pending retry.
+	var gens []int64
+	q2 := newQueue(t.Context(), 1, func(_ context.Context, task Task) bool {
+		mu.Lock()
+		gens = append(gens, task.Generation)
+		mu.Unlock()
+		return task.Generation == 1
+	}, &sync.RWMutex{})
+	q2.retryBase = time.Hour
+	q2.Enqueue(Task{"e1", 1})
+	waitUntil(t, "first attempt", func() bool { mu.Lock(); defer mu.Unlock(); return len(gens) == 1 })
+	q2.Enqueue(Task{"e1", 2})
+	waitUntil(t, "gen 2", func() bool { mu.Lock(); defer mu.Unlock(); return len(gens) == 2 })
+	mu.Lock()
+	if gens[1] != 2 {
+		t.Fatalf("gens = %v", gens)
+	}
+	mu.Unlock()
+	q2.Stop()
+}
+
+func TestQueue_PauseDrainResume(t *testing.T) {
+	var ran atomic.Int32
+	q := newQueue(t.Context(), 1, func(context.Context, Task) bool { ran.Add(1); return false }, &sync.RWMutex{})
+	q.Pause()
+	q.Enqueue(Task{"a", 1})
+	time.Sleep(20 * time.Millisecond)
+	if ran.Load() != 0 {
+		t.Fatal("ran while paused")
+	}
+	if !q.Drain(t.Context()) {
+		t.Fatal("drain")
+	}
+	q.Resume()
+	q.WaitIdle(t.Context())
+	if ran.Load() != 1 {
+		t.Fatalf("ran = %d", ran.Load())
+	}
+}
+
+func TestQueue_GateExcludesReconcile(t *testing.T) {
+	gate := &sync.RWMutex{}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	q := newQueue(t.Context(), 1, func(context.Context, Task) bool {
+		close(started)
+		<-release
+		return false
+	}, gate)
+	q.Enqueue(Task{"a", 1})
+	<-started
+	if gate.TryLock() {
+		t.Fatal("reconcile could start while a call is in flight")
+	}
+	close(release)
+	q.WaitIdle(t.Context())
+	if !gate.TryLock() {
+		t.Fatal("gate still held after the call")
+	}
+	gate.Unlock()
+}
