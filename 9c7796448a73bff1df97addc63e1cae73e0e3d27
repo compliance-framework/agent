@@ -1,0 +1,2 @@
+lisa-addressed:
+#174 thread PRRT_kwDONKnom86-18qb: Reconcile/replay/ListEffects go through entriesFor (checkTarget against the current registry/manifest, fixed on #172) and execFor (#171). Added TestRuntime_NarrowedTargetsAreNotActedOn; ConfigChanges now expects Reconcile:0 after e1's target is excluded.
