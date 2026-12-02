@@ -1,0 +1,2 @@
+lisa-addressed:
+go.sum tidied against api effectors/28-resume-repeats (top of api stack #604, PR #628 @54ed785): api/sdk tests reach internal/service/rules -> google/cel-go, so go.sum needs cel-go, cel.dev/expr, antlr4-go and genproto/googleapis/api entries. go.sum only; no go.mod change. Added on #165 because the ../api replace starts here.
