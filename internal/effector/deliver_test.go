@@ -127,3 +127,30 @@ func TestRuntime_StartupAppliesWhatIsBehind(t *testing.T) {
 	assert.Equal(t, 1, countPrefix(calls, "Apply:e-behind:2"), "calls = %v", calls)
 	assert.Equal(t, 1, countPrefix(calls, "Clear:e-cleared:3"), "calls = %v", calls)
 }
+
+// TestRuntime_FetchedEffectsAreTargetChecked: fetched effects get the same target checks as
+// deliveries. One outside the action's targets, or whose target.value differs from its
+// identity, is reported failed without calling the plugin, and stays held.
+func TestRuntime_FetchedEffectsAreTargetChecked(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	excluded := apiEffect("e-excluded", 1, 0, "activated", "active")
+	excluded["target"] = map[string]any{"identity": "slack-channel:#platform-exec", "scheme": "slack-channel", "value": "#platform-exec"}
+	mismatch := apiEffect("e-mismatch", 1, 0, "activated", "active")
+	mismatch["target"] = map[string]any{"identity": "slack-channel:#platform-a", "scheme": "slack-channel", "value": "#platform-exec"}
+	f.effects = []map[string]any{apiEffect("e-ok", 1, 0, "activated", "active"), excluded, mismatch}
+	p := &fakePlugin{}
+	rep := &recordingReporter{}
+	r, _ := newAPIRuntime(t, p, f, Options{Reporter: rep})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+	assert.ElementsMatch(t, []string{
+		"e-ok:1:applied:",
+		"e-excluded:1:failed:target refused by the agent: target-not-allowed",
+		"e-mismatch:1:failed:target refused by the agent: target-mismatch",
+	}, rep.Reports())
+	calls := p.Calls()
+	assert.Equal(t, 1, countPrefix(calls, "Apply:e-ok:1"), "calls = %v", calls)
+	assert.Equal(t, 0, countPrefix(calls, "Apply:e-excluded"), "calls = %v", calls)
+	assert.Equal(t, 0, countPrefix(calls, "Apply:e-mismatch"), "calls = %v", calls)
+	assert.Equal(t, 3, r.Store().Len(), "refused effects stay held, so the held digest matches the API's")
+}

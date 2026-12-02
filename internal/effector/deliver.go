@@ -31,6 +31,13 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 		if !ok || a.Plugin != plugin {
 			return false
 		}
+		if reason := r.checkTarget(a, e); reason != "" {
+			// The current config refuses the target (a fetched effect the API shouldn't
+			// hold, or one held from before the action's targets narrowed): report failed
+			// without calling the plugin, and don't retry.
+			r.report(ctx, e, failedResult("target refused by the agent: "+reason))
+			return false
+		}
 		client, err := r.sup.Client(plugin)
 		if err != nil {
 			// The plugin is restarting: the restart replays every effect it holds.
