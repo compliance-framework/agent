@@ -141,6 +141,9 @@ func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.
 	if err != nil {
 		return nil, fmt.Errorf("describe: %w", err)
 	}
+	if err := checkManifestSchemas(manifest); err != nil {
+		return nil, fmt.Errorf("describe: %w", err)
+	}
 	cfg, err := toStruct(stringMapToAny(spec.Config))
 	if err != nil {
 		return nil, fmt.Errorf("plugin config: %w", err)
@@ -188,6 +191,7 @@ func validateActions(ctx context.Context, client Plugin, manifest *proto.Manifes
 				errs = append(errs, fmt.Errorf("action %s: rule kind %q is not supported by effect %q", a.Name, k, a.Effect))
 			}
 		}
+		errs = append(errs, checkActionParams(a, capability.GetParamsSchema())...)
 		cfg, err := toStruct(a.Config)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("action %s: config: %w", a.Name, err))

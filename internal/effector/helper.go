@@ -36,7 +36,7 @@ func (h *helper) ListEffects(_ context.Context, req *proto.ListEffectsRequest) (
 		a, _ := reg.Action(e.Action())
 		er, err := h.r.effectRequest(a, e)
 		if err != nil {
-			// An unusable request: the effect is reported failed, and the plugin never
+			// Invalid rule params: the effect is reported failed, and the plugin never
 			// gets it.
 			continue
 		}

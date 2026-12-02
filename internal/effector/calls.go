@@ -51,11 +51,21 @@ func normalizeResult(ctx context.Context, res *proto.Result, err error) *proto.R
 }
 
 // effectRequest builds the request for an effect: the action, its config, the effect
-// document (the effect object's JSON) and the action's resolved on_clear.
-func effectRequest(a *ActionSpec, e *Entry, onClear string) (*proto.EffectRequest, error) {
+// document (the effect object's JSON), the action's resolved on_clear and the effective
+// params for the plugin's parameter schema (schema). Rule params that don't match the schema
+// are an *InvalidParamsError.
+func effectRequest(a *ActionSpec, e *Entry, onClear string, schema []byte) (*proto.EffectRequest, error) {
 	cfg, err := toStruct(a.Config)
 	if err != nil {
 		return nil, fmt.Errorf("action %s config: %w", a.Name, err)
 	}
-	return &proto.EffectRequest{Action: a.Name, ActionConfig: cfg, EffectDocument: e.Doc, OnClear: onClear}, nil
+	eff, err := effectiveParams(a, schema, ruleParams(e))
+	if err != nil {
+		return nil, err
+	}
+	ps, err := toParamsStruct(eff)
+	if err != nil {
+		return nil, fmt.Errorf("action %s params: %w", a.Name, err)
+	}
+	return &proto.EffectRequest{Action: a.Name, ActionConfig: cfg, EffectDocument: e.Doc, OnClear: onClear, Params: ps}, nil
 }

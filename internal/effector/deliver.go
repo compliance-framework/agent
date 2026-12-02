@@ -16,9 +16,10 @@ func (r *Runtime) onClear(a *ActionSpec) string {
 	return firstNonEmpty(a.OnClear, CapabilityFor(r.sup.Manifest(a.Plugin), a.Effect).GetDefaultOnClear(), agentconfig.OnClearNone)
 }
 
-// effectRequest builds the request for e with the action's resolved on_clear.
+// effectRequest builds the request for e with the action's resolved on_clear and the
+// effective params for the plugin's parameter schema.
 func (r *Runtime) effectRequest(a *ActionSpec, e *Entry) (*proto.EffectRequest, error) {
-	return effectRequest(a, e, r.onClear(a))
+	return effectRequest(a, e, r.onClear(a), paramsSchema(r.sup.Manifest(a.Plugin), a.Effect))
 }
 
 // execFor returns the queue's exec function for a plugin: call Apply or Clear for the
@@ -40,8 +41,9 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 		}
 		req, err := r.effectRequest(a, e)
 		if err != nil {
-			// An unusable request fails the same way on a retry: report failed without
-			// calling the plugin, and don't retry. A new generation is delivered as usual.
+			// Invalid rule params (or an unusable action config) fail the same way on a
+			// retry: report failed without calling the plugin, and don't retry. A new
+			// generation (the rule's params fixed) is delivered as usual.
 			r.report(e, failedResult(err.Error()))
 			return false
 		}
