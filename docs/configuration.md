@@ -285,6 +285,119 @@ the version of this agent library the plugin binary was built with, read from it
 It is empty when unknown (a `replace`d or `(devel)` build, or a binary without build info). It is diagnostic only:
 nothing is gated on it.
 
+## Effector plugins
+
+An agent can also run **effector plugins**: plugins that act on effects the CCF API sends (post a Slack message, block a
+pull request) instead of collecting evidence. They run next to collector plugins in the same agent. The design is in the
+API repository's `docs/effectors/` (`effector-interface.md`, `plugin-runtime.md`, `wire-interface.md`). Plugin authors
+import this repository's `effector` package (`effector.Serve(impl)`).
+
+```yaml
+daemon: true                      # required when an effector plugin is enabled
+
+effector:                         # required when an effector plugin is enabled; never set by a remote overlay
+  listen: 0.0.0.0:8443            # the listener (deliveries, /healthz, /readyz, /metrics)
+  public_url: https://agent-platform.acme.internal   # must equal the base URL an admin set for this agent in the API
+  tls:                            # optional: omit when TLS is terminated in front of the agent
+    cert: /tls/tls.crt
+    key: /tls/tls.key
+  stale_after: 15m                # no successful API contact for this long: on_stale applies
+  defaults:
+    on_stale: keep                # keep | fail-open | fail-closed
+    reconcile_interval: 10m
+    targets_refresh: 15m
+
+plugins:
+  slack:
+    type: effector                # collector (the default) or effector
+    source: ghcr.io/compliance-framework/effector-slack-notify:1.0.0   # or a local path to the binary
+    apply_timeout: 60s            # Apply and Clear (default 60s)
+    reconcile_timeout: 10m        # Reconcile (default 10m)
+    reconcile_interval: 5m        # overrides effector.defaults
+    max_concurrency: 4            # calls in parallel across effects (default 4)
+    config:                       # plugin config: credentials and connection
+      bot_token: ${env:SLACK_BOT_TOKEN}
+    actions:                      # at least one
+      notify-platform:            # unique across the agent, ^[a-z0-9][a-z0-9-]{0,62}$
+        description: Short alert to platform channels
+        effect: notify            # an effect the plugin declares
+        targets:                  # an allowlist: scheme:glob (* not across /, ** across /, ? one character)
+          include: ["slack-channel:#platform", "slack-channel:#platform-*"]
+          exclude: ["slack-channel:#platform-exec"]
+        rule_kinds: [state]       # optional narrowing: state, event
+        on_clear: resolve         # revert | resolve | none (default: the plugin's default for the effect)
+        on_stale: keep            # overrides plugin and defaults
+        config:                   # action config, passed with every effect; ${env:NAME} resolved at any depth
+          template: short
+        params:                   # optional: the rule action params (the plugin's params_schema for the effect)
+          defaults:               # over the schema's defaults; must validate against the schema
+            layout: short
+          locked: [layout]        # dotted paths rules can't set ("on.repeated.text"), or "*" for every parameter
+```
+
+Rules, checked at startup (and on every overlay):
+
+- An effector plugin needs `actions` and may not set `schedule`, `policies`, `policy_data` or `policy_behavior`. A
+  collector plugin may not set `actions` or the effector-only fields above.
+- An enabled effector plugin needs `daemon: true` and the `effector` block. A disabled one needs neither.
+- Target patterns follow the grammar in `pkg/effector/targets` of the API module; durations are Go durations.
+- At startup the agent starts each effector plugin, calls `Describe`, `Configure` and, for each action, checks that the
+  plugin declares the action's `effect`, the schemes of its target patterns and its `rule_kinds`, then calls
+  `ValidateAction`. Any failure at startup stops the agent (exit 1). On a reload or an overlay the new configuration
+  fails to start: the agent falls back to the previous one and reports the failure.
+- Action params (the API's `docs/effectors/action-parameters.md`): every capability's `params_schema` must stay inside
+  the supported JSON Schema subset, or the plugin is refused. `params.defaults` must validate against the action's
+  schema and each `params.locked` path must exist in it; without a schema, only `locked: ["*"]` is allowed. The agent
+  registers each action's schema, defaults and locks, and on every call merges the schema's defaults, `params.defaults`,
+  the rule action's `params` (from the effect document) and the locked fields (the operator's value wins) into
+  `EffectRequest.params`. Rule params that don't match the schema are not sent to the plugin: the delivery is accepted
+  and the effect is reported `failed` with the field errors.
+- Parameter names are kept exactly as written. Viper lowercases keys read from the configuration file, so plugins name
+  their parameters in lowercase snake_case (`layout`, `on.repeated.text`), and `params.defaults` and `params.locked`
+  use the same names.
+- `trusted_sources` and `allow_local_sources` apply to effector sources exactly as to collector sources. A local path
+  works like a collector's local source.
+
+What the agent does with them:
+
+- Each enabled effector plugin is one long-lived process, restarted with backoff (1s doubling to 1m) after a crash;
+  after a restart it is configured again, its effects are replayed and it is reconciled. Effector plugins never run on
+  the scheduler and never get the `ApiHelper` (no evidence).
+- Startup: start the plugins, register the actions with the API (`PUT /api/agent/instances/{id}/effector`), fetch every
+  effect, apply or clear what the API has no status for at the current generation, `Reconcile` each plugin, then
+  `/readyz` answers 200.
+- The listener serves `POST /v1/webhook` (signed deliveries; 202 queued, 409 older generation, 410 unknown action, 403
+  target outside the action's allowlist, 401 bad signature or timestamp, 503 while starting without keys, restarting a
+  plugin or shutting down), `GET /healthz`, `GET /readyz` and `GET /metrics` (Prometheus, `ccf_effector_*`).
+- One call at a time per effect, the newest generation wins, up to `max_concurrency` calls per plugin; a failed `Apply`
+  or `Clear` of a state effect is retried (30s doubling to 1h). Every result is reported to the API.
+- The heartbeat carries `effector.registration_revision` and `effector.held_digest`; the response's delivery keys
+  replace the agent's, and `resync: true` refetches every effect and reconciles.
+- Past `stale_after` without a successful API call, each action's `on_stale` applies once: `keep` changes nothing,
+  `fail-open` clears its active state effects (and re-applies them when the API is back), `fail-closed` keeps them.
+- Remote configuration: `effector` is a locked key, and anything that widens what an effector can do (adding an
+  effector plugin or an action, adding an include, removing an exclude, changing `effect`, `publish_targets: true`) is
+  forbidden in every mode. Action config keys are overridable only when listed in
+  `remote_config.overridable_action_config_flags` as `<plugin>:<action>:<key>`. An overlay changes action params at
+  `plugins.<p>.actions.<a>.params`: adding a `params.locked` entry is safe, changing a `params.defaults` value or
+  removing a lock is unsafe (it needs `apply_all`). On an applied change, a plugin whose
+  source or config changed is drained and restarted, one whose actions changed only re-validates them, and the agent
+  registers again; plugins that didn't change aren't touched, and the listener keeps running. Changes to
+  `effector.listen` or `effector.tls` in the file take effect after a restart.
+
+Not in phase 1: provider webhooks (`/ext/{plugin}/…`, `HandleExternal`), published targets (`ListTargets`,
+`publish_targets`), observations and context (`EffectorHelper.Observe` and `GetContext` answer `Unimplemented`), and
+multiple replicas of an agent with effector plugins.
+
+### Validating a configuration
+
+```shell
+ccf-agent validate --config agent.yaml                  # file checks, then start each effector plugin and check its actions
+ccf-agent validate --config agent.yaml --skip-plugins   # file checks only (no download, nothing started)
+```
+
+`validate` exits non-zero on any error and never contacts the API.
+
 ## State directory and instance ID
 
 Each agent instance keeps state in `.compliance-framework/state/<key>/`, relative to the working directory, where
