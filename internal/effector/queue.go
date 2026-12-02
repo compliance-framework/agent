@@ -73,6 +73,17 @@ func newQueue(ctx context.Context, max int, exec ExecFunc, gate *sync.RWMutex) *
 	}
 }
 
+// setMax changes the concurrency cap.
+func (q *queue) setMax(max int) {
+	if max <= 0 {
+		max = 1
+	}
+	q.mu.Lock()
+	q.max = max
+	q.dispatchLocked()
+	q.mu.Unlock()
+}
+
 // Enqueue queues t. An older generation than one queued or running is dropped; a newer one
 // replaces the queued one and cancels a pending retry.
 func (q *queue) Enqueue(t Task) {

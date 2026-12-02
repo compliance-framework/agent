@@ -15,6 +15,9 @@ import (
 const (
 	DefaultReportRetryBase = time.Second
 	DefaultReportRetryMax  = 5 * time.Minute
+	// reportSettleTimeout bounds how long Reconcile waits for queued status reports, so it
+	// sees the refs they carry without blocking on an unreachable API.
+	reportSettleTimeout = 10 * time.Second
 )
 
 // ErrReportRejected is returned (wrapped) by a Reporter when the API rejected a report for
@@ -190,6 +193,24 @@ func (o *outbox) send(s *outSlot, p *pendingReport) {
 		case <-time.After(delay):
 		}
 		delay = min(delay*2, o.max)
+	}
+}
+
+// waitIdle waits until no report is queued or being sent, or ctx is done.
+func (o *outbox) waitIdle(ctx context.Context) bool {
+	for {
+		o.mu.Lock()
+		idle := len(o.slots) == 0
+		ch := o.changed
+		o.mu.Unlock()
+		if idle {
+			return true
+		}
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return false
+		}
 	}
 }
 
