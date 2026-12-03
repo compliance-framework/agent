@@ -55,13 +55,6 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 			r.report(e, failedResult(err.Error()))
 			return false
 		}
-		if failingOpen, clearNow := r.failOpenStep(a, e); failingOpen {
-			if clearNow {
-				res := callClear(ctx, client, rt.spec.Load(), req, r.metrics)
-				r.logger.Warn("on_stale fail-open: cleared", "effect", e.ID(), "action", a.Name, "status", res.GetStatus(), "message", res.GetMessage())
-			}
-			return false
-		}
 		res := callEffect(ctx, client, rt.spec.Load(), e, req, r.metrics)
 		r.report(e, res)
 		return res.GetStatus() == ef.StatusFailed && !e.IsEvent()
