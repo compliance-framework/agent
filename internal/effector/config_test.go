@@ -12,7 +12,7 @@ import (
 func TestBuildConfig_DefaultsAndOverrides(t *testing.T) {
 	block, plugins := testPluginConfig()
 	block.StaleAfter = "5m"
-	block.Defaults.OnStale = agentconfig.OnStaleFailOpen
+	block.Defaults.OnStale = agentconfig.OnStaleKeep
 	block.Defaults.ReconcileInterval = "2m"
 	plugins["slack"].ApplyTimeout = "7s"
 	plugins["disabled"] = &agentconfig.Plugin{Type: agentconfig.PluginTypeEffector, Source: "./x", Enabled: new(bool)}
@@ -31,7 +31,7 @@ func TestBuildConfig_DefaultsAndOverrides(t *testing.T) {
 	assert.Equal(t, "/bin/slack", p.Path)
 	assert.Equal(t, "sha256:x", p.Digest)
 	a := p.Actions["notify-platform"]
-	assert.Equal(t, agentconfig.OnStaleFailOpen, a.OnStale)
+	assert.Equal(t, agentconfig.OnStaleKeep, a.OnStale)
 	assert.True(t, a.Allows("slack-channel:#platform-alerts"))
 	assert.False(t, a.Allows("slack-channel:#platform-exec"), "excluded")
 	assert.False(t, a.Allows("slack-channel:#other"), "not included")
