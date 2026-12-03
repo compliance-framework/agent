@@ -301,9 +301,9 @@ effector:                         # required when an effector plugin is enabled;
   tls:                            # optional: omit when TLS is terminated in front of the agent
     cert: /tls/tls.crt
     key: /tls/tls.key
-  stale_after: 15m                # no successful API contact for this long: on_stale applies
+  stale_after: 15m                # the agent's own API calls failing for this long: the agent is stale
   defaults:
-    on_stale: keep                # keep | fail-open | fail-closed
+    on_stale: keep                # only keep (TODO: add more on_stale behaviours in the future)
     reconcile_interval: 10m
     targets_refresh: 15m
 
@@ -373,8 +373,10 @@ What the agent does with them:
   or `Clear` of a state effect is retried (30s doubling to 1h). Every result is reported to the API.
 - The heartbeat carries `effector.registration_revision` and `effector.held_digest`; the response's delivery keys
   replace the agent's, and `resync: true` refetches every effect and reconciles.
-- Past `stale_after` without a successful API call, each action's `on_stale` applies once: `keep` changes nothing,
-  `fail-open` clears its active state effects (and re-applies them when the API is back), `fail-closed` keeps them.
+- Past `stale_after` without a successful API call the agent is stale: it logs it, and
+  `ccf_effector_api_last_contact_age_seconds` shows it. `on_stale` accepts only `keep`, so effects stay as they are:
+  the API may still reach the agent, and webhooks are handled as usual. Other `on_stale` behaviours (such as
+  `fail-open`, `fail-closed`) are future work and rejected by validation.
 - Remote configuration: `effector` is a locked key, and anything that widens what an effector can do (adding an
   effector plugin or an action, adding an include, removing an exclude, changing `effect`, `publish_targets: true`) is
   forbidden in every mode. Action config keys are overridable only when listed in
