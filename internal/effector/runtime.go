@@ -513,7 +513,7 @@ func (r *Runtime) manifestOf(plugin string, rt *pluginRT) *proto.Manifest {
 // can't be checked and is allowed: callers that act on it (execFor) need the plugin up, and
 // Accept answers 503 instead.
 func (r *Runtime) checkTargetWith(a *ActionSpec, e *Entry, manifest *proto.Manifest) string {
-	if e.wrapped {
+	if e.wrapped || e.ambiguous {
 		return reasonTargetMismatch
 	}
 	t := e.Effect.Target

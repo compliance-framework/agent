@@ -31,7 +31,8 @@ type fakeAPI struct {
 	signer *testSigner
 
 	mu           sync.Mutex
-	effects      []map[string]any // what GET /api/agent/effects returns
+	effects      []map[string]any  // what GET /api/agent/effects returns
+	rawEffects   []json.RawMessage // returned as is after effects, on the last page
 	registration map[string]any
 	registered   int
 	statuses     []string // "id:gen:status"
@@ -62,7 +63,13 @@ func (f *fakeAPI) handler() http.Handler {
 	mux.HandleFunc("GET /api/agent/effects", func(w http.ResponseWriter, r *http.Request) {
 		f.checkAuth(r)
 		f.mu.Lock()
-		all := append([]map[string]any{}, f.effects...)
+		all := make([]any, 0, len(f.effects)+len(f.rawEffects))
+		for _, e := range f.effects {
+			all = append(all, e)
+		}
+		for _, e := range f.rawEffects {
+			all = append(all, e)
+		}
 		f.mu.Unlock()
 		// Two pages: one effect on the first, the rest on the second.
 		page, next := all, ""

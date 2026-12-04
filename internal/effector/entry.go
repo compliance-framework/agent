@@ -1,9 +1,14 @@
 package effector
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 )
@@ -30,6 +35,12 @@ type Entry struct {
 	// written to unwrap a whole delivery body would read the target from it, not the one the
 	// agent checked, so checkTarget refuses such a document.
 	wrapped bool
+	// ambiguous is set when an object anywhere in Doc has two keys equal under Unicode case
+	// folding (an exact duplicate, or "target" and "Target"). The agent reads such a
+	// document as encoding/json does (case-insensitive, last key wins); a plugin with a map,
+	// Python's json or a first-wins parser can read another target, so checkTarget refuses
+	// it.
+	ambiguous bool
 }
 
 // ID is the effect ID.
@@ -102,7 +113,79 @@ func ParseEntry(doc json.RawMessage) (*Entry, error) {
 			break
 		}
 	}
-	return &Entry{Effect: e, Doc: append(json.RawMessage(nil), doc...), wrapped: wrapped}, nil
+	ambiguous, err := hasAmbiguousKeys(doc)
+	if err != nil {
+		return nil, fmt.Errorf("decode effect: %w", err)
+	}
+	return &Entry{Effect: e, Doc: append(json.RawMessage(nil), doc...), wrapped: wrapped, ambiguous: ambiguous}, nil
+}
+
+// hasAmbiguousKeys walks doc's tokens once and reports whether any object has two keys
+// equal under the case folding encoding/json matches field names with (foldKey). doc has
+// already been decoded, so it is valid JSON within encoding/json's nesting limit.
+func hasAmbiguousKeys(doc []byte) (bool, error) {
+	dec := json.NewDecoder(bytes.NewReader(doc))
+	type frame struct {
+		object bool
+		key    bool // the next token in this object is a key
+		keys   map[string]struct{}
+	}
+	var stack []*frame
+	for {
+		tok, err := dec.Token()
+		if errors.Is(err, io.EOF) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		if k, isKey := tok.(string); isKey && top != nil && top.object && top.key {
+			fk := foldKey(k)
+			if _, ok := top.keys[fk]; ok {
+				return true, nil
+			}
+			top.keys[fk] = struct{}{}
+			top.key = false
+			continue
+		}
+		switch tok {
+		case json.Delim('{'):
+			stack = append(stack, &frame{object: true, key: true, keys: map[string]struct{}{}})
+			continue
+		case json.Delim('['):
+			stack = append(stack, &frame{})
+			continue
+		case json.Delim('}'), json.Delim(']'):
+			stack = stack[:len(stack)-1]
+		}
+		// A value (or a closed object or array) ends a member of the enclosing object.
+		if len(stack) > 0 && stack[len(stack)-1].object {
+			stack[len(stack)-1].key = true
+		}
+	}
+}
+
+// foldKey is k folded as encoding/json folds field names (its foldName): ASCII letters
+// upper-cased, any other rune mapped through ToUpper(ToLower(r)). Two keys fold the same
+// exactly when strings.EqualFold says they are equal.
+func foldKey(k string) string {
+	var b strings.Builder
+	b.Grow(len(k))
+	for _, r := range k {
+		if r < utf8.RuneSelf {
+			if 'a' <= r && r <= 'z' {
+				r -= 'a' - 'A'
+			}
+			b.WriteRune(r)
+			continue
+		}
+		b.WriteRune(unicode.ToUpper(unicode.ToLower(r)))
+	}
+	return b.String()
 }
 
 // EntryFromEffect builds an entry from a parsed effect, for API clients that can't return

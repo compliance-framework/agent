@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -246,6 +248,86 @@ func TestRuntime_WrappedEffectDocumentsAreRefused(t *testing.T) {
 			_, held := r.Store().Get("e-fetched")
 			assert.True(t, held, "the refused fetched effect stays held, so the held digest matches the API's")
 		})
+	}
+}
+
+// ambiguousDocs are effect documents (ids a1..a6) the agent and a plugin can read two ways:
+// an object with two keys equal under case folding, at the top level, inside target and
+// deeper. The excluded target is first or lower-case, the allowed one later or upper-case:
+// encoding/json checks the allowed one, a map, Python's json or a first-wins parser reads
+// the excluded one.
+func ambiguousDocs() map[string]string {
+	common := `"generation":1,"transition":"activated","state":"active","action":{"rule-action-id":"ra1","effector-action":"notify-platform","effect":"notify"},"trigger":{"source":"evidence","subjects":[]}`
+	rule := `"rule":{"id":"r1","name":"Rule","kind":"state"}`
+	allowed := `{"identity":"slack-channel:#platform-a","scheme":"slack-channel","value":"#platform-a"}`
+	excluded := `{"identity":"slack-channel:#platform-exec","scheme":"slack-channel","value":"#platform-exec"}`
+	return map[string]string{
+		"top-level case variant": `{"id":"a1",` + common + `,` + rule + `,"target":` + excluded + `,"Target":` + allowed + `}`,
+		"top-level duplicate":    `{"id":"a2",` + common + `,` + rule + `,"target":` + excluded + `,"target":` + allowed + `}`,
+		"inside target":          `{"id":"a3",` + common + `,` + rule + `,"target":{"identity":"slack-channel:#platform-exec","IDENTITY":"slack-channel:#platform-a"}}`,
+		"deeper":                 `{"id":"a4",` + common + `,"rule":{"id":"r1","name":"Rule","kind":"state","Kind":"event"},"target":` + allowed + `}`,
+		"in an array":            `{"id":"a5","generation":1,"transition":"activated","state":"active","action":{"rule-action-id":"ra1","effector-action":"notify-platform","effect":"notify"},"trigger":{"source":"evidence","subjects":[{"id":"s1","ID":"s2"}]},` + rule + `,"target":` + allowed + `}`,
+		"duplicate id":           `{"id":"a6","id":"a6",` + common + `,` + rule + `,"target":` + allowed + `}`,
+	}
+}
+
+// TestRuntime_AmbiguousKeysAreRefused: a document with an object holding two keys equal
+// under case folding, anywhere, is refused: delivered (403 target-mismatch) or fetched
+// (reported failed, held), and the plugin is never called for it, also after the failed
+// report is merged into it (the merge re-encodes the document, dropping exact duplicates).
+func TestRuntime_AmbiguousKeysAreRefused(t *testing.T) {
+	docs := ambiguousDocs()
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	for _, raw := range docs {
+		f.rawEffects = append(f.rawEffects, json.RawMessage(strings.ReplaceAll(raw, `"id":"a`, `"id":"f`)))
+	}
+	p := &fakePlugin{}
+	rep := &recordingReporter{}
+	r, _ := newAPIRuntime(t, p, f, Options{Reporter: rep})
+	l := r.opts.Launcher.(*fakeLauncher)
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+
+	for name, raw := range docs {
+		e, err := ParseEntry([]byte(raw))
+		require.NoError(t, err, name)
+		assert.Equal(t, DeliveryOutcome{http.StatusForbidden, "target-mismatch"}, r.Accept(e), name)
+	}
+	var want []string
+	for id := 1; id <= len(docs); id++ {
+		want = append(want, "f"+strconv.Itoa(id)+":1:failed:target refused by the agent: target-mismatch")
+	}
+	waitUntil(t, "fetched ones reported", func() bool { return len(rep.Reports()) == len(docs) })
+	assert.ElementsMatch(t, want, rep.Reports())
+	for id := 1; id <= len(docs); id++ {
+		r.store.MergeApplied("f"+strconv.Itoa(id), 1, &proto.Result{Status: ef.StatusFailed}, time.Now()) //nolint:errcheck // as the outbox does
+	}
+	l.lastProc().Kill() // a crash restart replays what the plugin holds
+	waitUntil(t, "restarted", func() bool { return l.Launches() >= 2 && r.sup.Ready("slack") })
+	r.Reconcile(t.Context(), "slack", true)
+	time.Sleep(50 * time.Millisecond)
+	assert.Zero(t, countPrefix(p.Calls(), "Apply:"), "calls = %v", p.Calls())
+	for _, e := range r.entriesFor("slack") {
+		t.Errorf("entriesFor gives the plugin %s", e.ID())
+	}
+}
+
+// TestHasAmbiguousKeys: only two keys of one object that fold the same are ambiguous; the
+// same key in different objects or array elements, or keys that only look alike, aren't.
+func TestHasAmbiguousKeys(t *testing.T) {
+	for doc, want := range map[string]bool{
+		`{"a":1,"b":{"a":2},"c":[{"a":3},{"a":4}]}`: false,
+		`{"id":1,"ids":2,"i_d":3,"Id ":4}`:          false,
+		`{"a":1,"A":2}`:                             true,
+		`{"a":1,"a":2}`:                             true,
+		`{"x":{"y":[1,{"k":1,"\u212a":2}]}}`:        true, // the Kelvin sign folds to k
+		`{"x":[{"s":1},{"\u017f":1}]}`:              false,
+		`{"x":{"s":1,"\u017f":1}}`:                  true, // the long s folds to s
+		`{"e":{},"E":[]}`:                           true,
+	} {
+		got, err := hasAmbiguousKeys([]byte(doc))
+		require.NoError(t, err, doc)
+		assert.Equal(t, want, got, doc)
 	}
 }
 

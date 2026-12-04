@@ -91,6 +91,10 @@ func (e *Entry) withApplied(gen int64, res *proto.Result, at time.Time) (*Entry,
 		return nil, err
 	}
 	next.seq = e.seq
+	// Re-encoding through a map drops exact duplicate keys: a document refused for them, or
+	// for a wrapper, stays refused after a merge.
+	next.ambiguous = next.ambiguous || e.ambiguous
+	next.wrapped = next.wrapped || e.wrapped
 	return next, nil
 }
 

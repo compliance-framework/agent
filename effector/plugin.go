@@ -14,7 +14,9 @@
 // target.scheme, target.value): don't unwrap an "effect" member. The agent checks that
 // target against the operator's config before calling the plugin, and refuses a document
 // with a top-level "effect" member in any letter case ("Effect" too: encoding/json matches
-// field names case-insensitively).
+// field names case-insensitively), or with an object holding two keys equal under case
+// folding ("target" and "Target", or an exact duplicate), since parsers disagree on which
+// one wins.
 //
 // Parameter names: a capability's params_schema (Capability.params_schema) must name its
 // properties, at every depth, in lowercase snake_case (layout, on.repeated.text,
