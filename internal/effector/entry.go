@@ -22,6 +22,9 @@ type Entry struct {
 	Doc json.RawMessage
 
 	seq uint64 // store sequence when stored, to keep deliveries that race a full fetch
+	// mergeSeq is the store sequence when a report the API accepted was last merged into it
+	// (Store.MergeApplied), to keep it over a full fetch that read the effect before.
+	mergeSeq uint64
 	// wrapped is set when Doc has a top-level "effect" member. Plugins written to unwrap a
 	// whole delivery body would read the target from it, not the one the agent checked, so
 	// checkTarget refuses such a document.

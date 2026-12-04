@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -320,4 +321,73 @@ func mustJSON(t *testing.T, v any) string {
 	raw, err := json.Marshal(v)
 	require.NoError(t, err)
 	return string(raw)
+}
+
+// resyncGateAPI answers the first raw list (startup) at once; a later one closes read (the
+// API has read the effects) and waits for release.
+type resyncGateAPI struct {
+	rawAPI
+	lists atomic.Int32
+	read  chan struct{}
+}
+
+func (f *resyncGateAPI) ListAllEffectsRaw(ctx context.Context, plugin, state string) ([]json.RawMessage, error) {
+	if f.lists.Add(1) == 1 {
+		return f.docs, nil
+	}
+	close(f.read)
+	return f.rawAPI.ListAllEffectsRaw(ctx, plugin, state)
+}
+
+// TestRuntime_ResyncKeepsAReportAcceptedDuringItsFetch: a resync whose fetch read an effect
+// before a report for it was accepted doesn't undo the report: the held entry and the
+// resync's Reconcile keep the reported refs.
+func TestRuntime_ResyncKeepsAReportAcceptedDuringItsFetch(t *testing.T) {
+	doc := `{"id":"e1","generation":1,"transition":"activated","state":"active",` +
+		`"rule":{"id":"r","name":"R","kind":"state"},"action":{"effector-action":"notify-platform","effect":"notify"},` +
+		`"target":{"identity":"slack-channel:#platform-a"},"trigger":{"subjects":[]},` +
+		`"applied":{"generation":1,"status":"in-progress","refs":{"ts":"1.1"}}}`
+	api := &resyncGateAPI{rawAPI: rawAPI{release: make(chan struct{}), docs: []json.RawMessage{json.RawMessage(doc)}}, read: make(chan struct{})}
+	var mu sync.Mutex
+	var reconciled []map[string]any // the applied block of each reconciled e1
+	p := &fakePlugin{reconcile: func(req *proto.ReconcileRequest) *proto.ReconcileResponse {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, e := range req.GetEffects() {
+			reconciled = append(reconciled, appliedOf(t, &Entry{Doc: e.GetEffectDocument()}))
+		}
+		return &proto.ReconcileResponse{}
+	}}
+	r := New(Options{Launcher: &fakeLauncher{plugin: p}, API: func() API { return api },
+		SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: 10 * time.Millisecond})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	release := sync.OnceFunc(func() { close(api.release) })
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	t.Cleanup(release)
+	waitUntil(t, "ready", r.Ready)
+	mu.Lock()
+	before := len(reconciled)
+	mu.Unlock()
+
+	r.Resync()
+	<-api.read // the fetch has read e1 with ts 1.1
+	p.mu.Lock()
+	h := p.helper
+	p.mu.Unlock()
+	_, err := h.ReportStatus(t.Context(), &proto.ReportStatusRequest{EffectId: "e1", Generation: 1,
+		Result: &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"ts": "2.2"})}})
+	require.NoError(t, err)
+	waitUntil(t, "the report merged", func() bool {
+		held, _ := r.Store().Get("e1")
+		return appliedOf(t, held)["status"] == "applied"
+	})
+
+	release()
+	waitUntil(t, "the resync's reconcile", func() bool { mu.Lock(); defer mu.Unlock(); return len(reconciled) > before })
+	want := map[string]any{"ts": "2.2"}
+	held, _ := r.Store().Get("e1")
+	assert.Equal(t, want, appliedOf(t, held)["refs"], "held")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, want, reconciled[len(reconciled)-1]["refs"], "reconciled")
 }

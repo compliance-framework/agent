@@ -241,6 +241,8 @@ func (s *Store) MergeApplied(id string, gen int64, res *proto.Result, at time.Ti
 	if err != nil {
 		return err
 	}
+	s.seq++
+	next.mergeSeq = s.seq
 	s.entries[id] = next
 	return nil
 }
@@ -253,8 +255,10 @@ func (s *Store) Mark() uint64 {
 }
 
 // Replace replaces the held set with a full fetch, started when the store was at mark.
-// Entries stored after mark (deliveries that raced the fetch) win over fetched ones of a
-// lower or equal generation. It returns the entries that are new or changed generation
+// Entries stored after mark (deliveries that raced the fetch), or with a report merged
+// after it (the fetch may have read the effect before the API accepted the report), win
+// over fetched ones of a lower or equal generation; only a delivery after mark keeps an
+// entry the fetch doesn't have. It returns the entries that are new or changed generation
 // compared to what was held before.
 func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
 	s.mu.Lock()
@@ -265,7 +269,7 @@ func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
 		if s.droppedAtLocked(e.ID(), e.Generation()) {
 			continue // dropped after a final status the fetch raced
 		}
-		if cur, ok := s.entries[e.ID()]; ok && cur.seq > mark && cur.Generation() >= e.Generation() {
+		if cur, ok := s.entries[e.ID()]; ok && max(cur.seq, cur.mergeSeq) > mark && cur.Generation() >= e.Generation() {
 			next[e.ID()] = cur
 			continue
 		}

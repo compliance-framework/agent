@@ -2,8 +2,12 @@ package effector
 
 import (
 	"testing"
+	"time"
 
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestStore_OfferKeepsTheNewestGeneration(t *testing.T) {
@@ -75,4 +79,32 @@ func TestEntry_Method(t *testing.T) {
 	assert.False(t, effectDoc("e", 1, "activated", "active", "x:y").IsEvent())
 	_, err := ParseEntry([]byte(`{"id":"e","action":{}}`))
 	assert.ErrorContains(t, err, "no action.effector-action")
+}
+
+// TestStore_ReportMergedDuringAFetchSurvivesReplace: a report the API accepted after a full
+// fetch started (the fetch read the effect before the API stored the report) is kept over
+// the fetched copy of the same generation. It doesn't keep an effect the fetch no longer
+// has: only a delivery after the mark does.
+func TestStore_ReportMergedDuringAFetchSurvivesReplace(t *testing.T) {
+	s := NewStore()
+	s.Offer(effectDoc("a", 1, "activated", "active", "x:y"))
+	s.Offer(effectDoc("gone", 1, "activated", "active", "x:y"))
+	mark := s.Mark()
+	applied := &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"ts": "2.2"})}
+	require.NoError(t, s.MergeApplied("a", 1, applied, time.Now()))
+	require.NoError(t, s.MergeApplied("gone", 1, applied, time.Now()))
+	s.Replace([]*Entry{effectDoc("a", 1, "activated", "active", "x:y")}, mark)
+
+	held, ok := s.Get("a")
+	require.True(t, ok)
+	a := appliedOf(t, held)
+	assert.Equal(t, "applied", a["status"], "the merged report survives the fetch")
+	assert.Equal(t, map[string]any{"ts": "2.2"}, a["refs"])
+	_, ok = s.Get("gone")
+	assert.False(t, ok, "a merged report doesn't keep an effect the fetch no longer has")
+
+	// A later fetch (marked after the merge) replaces it as usual.
+	mark = s.Mark()
+	s.Replace([]*Entry{effectDoc("a", 2, "updated", "active", "x:y")}, mark)
+	assert.Equal(t, int64(2), s.Generation("a"))
 }
