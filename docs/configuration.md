@@ -339,7 +339,8 @@ Rules, checked at startup (and on every overlay):
 
 - An effector plugin needs `actions` and may not set `schedule`, `policies`, `policy_data` or `policy_behavior`. A
   collector plugin may not set `actions` or the effector-only fields above.
-- An enabled effector plugin needs `daemon: true` and the `effector` block. A disabled one needs neither.
+- An enabled effector plugin needs `daemon: true`, the `effector` block and `api.auth` (it registers its actions and
+  fetches effects as the agent). A disabled one needs none of them.
 - Target patterns follow the grammar in `pkg/effector/targets` of the API module; durations are Go durations.
 - At startup the agent starts each effector plugin, calls `Describe`, `Configure` and, for each action, checks that the
   plugin declares the action's `effect`, the schemes of its target patterns and its `rule_kinds`, and that what the

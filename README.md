@@ -116,8 +116,8 @@ in plugin config; the default mode, `report`, never fetches or applies one. Each
 ### Effector plugins
 
 Besides collector plugins, the agent can run effector plugins (`plugins.<name>.type: effector`), which act on effects
-sent by the API, such as posting a notification. They need `daemon: true` and a top-level `effector` block with the
-listener the API delivers to. See [effector plugins](./docs/configuration.md#effector-plugins).
+sent by the API, such as posting a notification. They need `daemon: true`, `api.auth` and a top-level `effector` block
+with the listener the API delivers to. See [effector plugins](./docs/configuration.md#effector-plugins).
 
 ## Usage
 

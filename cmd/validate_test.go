@@ -23,6 +23,9 @@ func TestValidateCmd(t *testing.T) {
 daemon: true
 api:
   url: http://localhost:8080
+  auth:
+    client_id: 123e4567-e89b-12d3-a456-426614174000
+    client_secret: s
 effector:
   listen: 127.0.0.1:0
   public_url: https://agent.example.test
@@ -54,5 +57,10 @@ plugins:
 	// File errors fail without starting anything.
 	if _, err := runValidateCmd(t, strings.Replace(yaml, "daemon: true", "daemon: false", 1)); err == nil || !strings.Contains(err.Error(), "/daemon") {
 		t.Fatalf("daemon rule: %v", err)
+	}
+	// An enabled effector plugin needs api.auth: registration would fail forever without it.
+	noAuth := strings.Replace(yaml, "  auth:\n    client_id: 123e4567-e89b-12d3-a456-426614174000\n    client_secret: s\n", "", 1)
+	if _, err := runValidateCmd(t, noAuth, "--skip-plugins"); err == nil || !strings.Contains(err.Error(), "/api/auth: an enabled effector plugin needs api auth") {
+		t.Fatalf("api.auth rule: %v", err)
 	}
 }

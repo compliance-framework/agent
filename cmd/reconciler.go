@@ -555,7 +555,7 @@ func (rc *reconciler) prepare(ctx context.Context, base *baseSnapshot, ov *agent
 		declared = merged
 	}
 
-	part := partitionByOrigin(declared.Validate(), touched)
+	part := partitionByOrigin(validateDeclared(declared), touched)
 	if len(part.overlay) > 0 || len(part.fatal) > 0 {
 		errs := agentconfig.ValidationErrors(append(append([]agentconfig.FieldError{}, part.overlay...), part.fatal...))
 		if ov == nil {

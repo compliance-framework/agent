@@ -246,7 +246,7 @@ func baseFromViper(cmd *cobra.Command, v *viper.Viper, raw []byte) (*baseSnapsho
 		raw:        raw,
 		envSourced: envSourcedPointers(v),
 	}
-	part := partitionByOrigin(declared.Validate(), nil)
+	part := partitionByOrigin(validateDeclared(declared), nil)
 	if len(part.fatal) > 0 {
 		return nil, agentconfig.ValidationErrors(part.fatal)
 	}
@@ -254,6 +254,25 @@ func baseFromViper(cmd *cobra.Command, v *viper.Viper, raw []byte) (*baseSnapsho
 	base.skip = part.skip
 	base.fingerprint = agentconfig.Digest(declared, base.redactOpts()...)
 	return base, nil
+}
+
+// validateDeclared is agentconfig's validation plus the agent's own rule: an enabled effector
+// plugin needs api.auth. The effector runtime registers its actions and fetches effects as
+// the agent; without credentials every registration fails and is retried forever.
+func validateDeclared(c agentconfig.Config) error {
+	var errs agentconfig.ValidationErrors
+	if err := c.Validate(); err != nil && !errors.As(err, &errs) {
+		return err
+	}
+	// A partial auth block already has its own error.
+	if c.HasEnabledEffectorPlugin() && c.API != nil && !c.API.HasAuth() && !c.API.HasPartialAuth() {
+		errs = append(errs, agentconfig.FieldError{Path: "/api/auth", Code: agentconfig.FieldCodeRequired,
+			Message: "an enabled effector plugin needs api auth (client_id and client_secret): effectors register and fetch effects as the agent"})
+	}
+	if len(errs) == 0 {
+		return nil
+	}
+	return errs
 }
 
 // validationPartition is the R34 split of a config's validation errors.

@@ -11,6 +11,9 @@ const effectorConfig = `
 daemon: true
 api:
   url: http://localhost:8080
+  auth:
+    client_id: 123e4567-e89b-12d3-a456-426614174000
+    client_secret: s
 effector:
   listen: 127.0.0.1:0
   public_url: https://agent.example.test
@@ -86,6 +89,11 @@ func TestLoadBase_EffectorValidation(t *testing.T) {
 			want: "/effector",
 		},
 		{
+			name: "api auth required",
+			yaml: strings.Replace(effectorConfig, "  auth:\n    client_id: 123e4567-e89b-12d3-a456-426614174000\n    client_secret: s\n", "", 1),
+			want: "/api/auth: an enabled effector plugin needs api auth (client_id and client_secret)",
+		},
+		{
 			name: "no schedule on effectors",
 			yaml: strings.Replace(effectorConfig, "    apply_timeout: 20s\n", "    apply_timeout: 20s\n    schedule: \"* * * * *\"\n", 1),
 			want: "/plugins/slack/schedule",
@@ -111,8 +119,11 @@ func TestLoadBase_EffectorValidation(t *testing.T) {
 	}
 }
 
+// TestLoadBase_DisabledEffectorNeedsNoBlock: a disabled effector plugin needs neither the
+// effector block nor api auth.
 func TestLoadBase_DisabledEffectorNeedsNoBlock(t *testing.T) {
 	yaml := strings.Replace(effectorConfig, "effector:\n  listen: 127.0.0.1:0\n  public_url: https://agent.example.test\n", "", 1)
+	yaml = strings.Replace(yaml, "  auth:\n    client_id: 123e4567-e89b-12d3-a456-426614174000\n    client_secret: s\n", "", 1) // nor api auth
 	yaml = strings.Replace(yaml, "    type: effector\n", "    type: effector\n    enabled: false\n", 1)
 	base := mustLoadBase(t, "yaml", strings.Replace(yaml, "daemon: true", "daemon: false", 1))
 	rt, err := toRuntime(base.declared, base.skip)
