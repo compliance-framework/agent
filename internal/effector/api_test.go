@@ -10,10 +10,13 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/sdk"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
@@ -359,6 +362,41 @@ func TestRuntime_ResyncDuringShutdown(t *testing.T) {
 		<-done
 		assert.False(t, r.Running())
 	}
+}
+
+// TestOutbox_ObservedAtIsWhenThePluginSawIt: observed-at is when the plugin returned the
+// status, on every attempt: a retry doesn't move it to the time the report was sent.
+func TestOutbox_ObservedAtIsWhenThePluginSawIt(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t), answers: map[string][]int{"e1": {http.StatusServiceUnavailable}}}
+	var mu sync.Mutex
+	var returned time.Time
+	p := &fakePlugin{apply: func(context.Context, map[string]any) (*proto.Result, error) {
+		mu.Lock()
+		returned = time.Now()
+		mu.Unlock()
+		return &proto.Result{Status: ef.StatusApplied}, nil
+	}}
+	r, _ := newAPIRuntime(t, p, f, Options{SkipListenerForTests: true, ReportRetryBase: 300 * time.Millisecond})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "the retry", func() bool { return countPrefix(f.Statuses(), "e1:1:applied") == 2 })
+	var observed []time.Time
+	f.mu.Lock()
+	for i, s := range f.statuses {
+		if strings.HasPrefix(s, "e1:") {
+			at, err := time.Parse(time.RFC3339Nano, f.statusBodies[i]["observed-at"].(string))
+			require.NoError(t, err)
+			observed = append(observed, at)
+		}
+	}
+	f.mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, observed, 2)
+	assert.True(t, observed[0].Equal(observed[1]), "the retry carries the first attempt's observed-at: %v", observed)
+	assert.WithinDuration(t, returned, observed[1], 100*time.Millisecond, "observed-at is when the plugin returned")
 }
 
 // TestOutbox_APIAnswers: what the outbox does with each answer of the API's status route

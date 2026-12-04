@@ -17,9 +17,11 @@ import (
 	"github.com/hashicorp/go-hclog"
 )
 
-// Reporter sends a result for one generation of an effect to the API.
+// Reporter sends a result for one generation of an effect to the API. observedAt is when
+// the plugin saw the status (its call returned, or it reported through the helper), the
+// same on every attempt.
 type Reporter interface {
-	Report(ctx context.Context, effectID string, generation int64, result *proto.Result) error
+	Report(ctx context.Context, effectID string, generation int64, result *proto.Result, observedAt time.Time) error
 }
 
 // ErrStaleReport is returned (wrapped) by a Reporter when the API already has a status for a

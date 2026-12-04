@@ -69,14 +69,14 @@ type apiReporter struct {
 // other 4xx the same report can never get past yields ErrReportRejected. 401 and 403 (an
 // invalid or expired token, an inactive agent, a revoked or expired key) and 429 are
 // transient: once the agent's credentials work again the API takes the report.
-func (rep apiReporter) Report(ctx context.Context, effectID string, generation int64, res *proto.Result) error {
+func (rep apiReporter) Report(ctx context.Context, effectID string, generation int64, res *proto.Result, observedAt time.Time) error {
 	client := rep.r.api()
 	if client == nil {
 		return errors.New("no API client")
 	}
 	cctx, cancel := context.WithTimeout(ctx, apiCallTimeout)
 	defer cancel()
-	err := client.ReportStatus(cctx, effectID, StatusReport(generation, res, time.Now().UTC()))
+	err := client.ReportStatus(cctx, effectID, StatusReport(generation, res, observedAt))
 	switch {
 	case err == nil:
 		rep.r.Contacted()

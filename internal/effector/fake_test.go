@@ -186,7 +186,7 @@ type recordingReporter struct {
 	err     error
 }
 
-func (r *recordingReporter) Report(_ context.Context, id string, gen int64, res *proto.Result) error {
+func (r *recordingReporter) Report(_ context.Context, id string, gen int64, res *proto.Result, _ time.Time) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.reports = append(r.reports, fmt.Sprintf("%s:%d:%s:%s", id, gen, res.GetStatus(), res.GetMessage()))

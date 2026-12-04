@@ -24,7 +24,8 @@ const (
 // good (a 4xx other than 401, 403, 404, 409 and 429): retrying the same report can't succeed.
 var ErrReportRejected = errors.New("effector: status report rejected")
 
-// pendingReport is a result waiting to be sent for one generation of an effect.
+// pendingReport is a result waiting to be sent for one generation of an effect. at is when
+// the plugin saw the status: every attempt sends it as observed-at.
 type pendingReport struct {
 	e   *Entry
 	res *proto.Result
@@ -93,7 +94,7 @@ func (o *outbox) submit(e *Entry, res *proto.Result) {
 }
 
 // coalesce returns the report to send instead of prev and next: the later generation wins
-// (next when equal), carrying over the refs and links of the one it replaces.
+// (next when equal), with its time, carrying over the refs and links of the one it replaces.
 func coalesce(prev, next *pendingReport) *pendingReport {
 	if prev == nil {
 		return next
@@ -162,7 +163,7 @@ func (o *outbox) send(s *outSlot, p *pendingReport) {
 			return
 		}
 		log := r.logger.With("effect", p.e.ID(), "generation", p.e.Generation(), "status", p.res.GetStatus())
-		err := r.opts.Reporter.Report(o.ctx, p.e.ID(), p.e.Generation(), p.res)
+		err := r.opts.Reporter.Report(o.ctx, p.e.ID(), p.e.Generation(), p.res, p.at)
 		switch {
 		case err == nil:
 			r.accepted(p)
