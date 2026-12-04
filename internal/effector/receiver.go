@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
@@ -199,6 +200,13 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 		rc.reject(w, http.StatusServiceUnavailable, "busy", "too many deliveries being read; retry")
 		return
 	}
+	if isTimeout(err) {
+		// The body didn't arrive in time (BodyGrace plus MinBodyRate): a slow network or a
+		// stalled sender, not a malformed delivery. 503, which the API retries (it gives up on
+		// 400, 413 and 422).
+		rc.reject(w, http.StatusServiceUnavailable, "body-timeout", "the body didn't arrive in time; retry")
+		return
+	}
 	if err != nil {
 		rc.reject(w, http.StatusBadRequest, "unreadable-body", err.Error())
 		return
@@ -249,6 +257,12 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 	default:
 		rc.reject(w, http.StatusUnprocessableEntity, "unknown-event", "unknown event type "+msg.Type)
 	}
+}
+
+// isTimeout reports whether err is a read past the connection's read deadline.
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.Is(err, os.ErrDeadlineExceeded) || (errors.As(err, &ne) && ne.Timeout())
 }
 
 // rejectUnverified answers a delivery that failed signature checking.

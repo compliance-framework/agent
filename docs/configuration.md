@@ -399,7 +399,8 @@ What the agent does with them:
   decodes into a struct (`target` and `Target` in the effect, or in its `rule`, `action`, `target`, `trigger` or
   `applied` block; keys of maps such as evidence labels, params and refs are data, matched exactly), or with an exact
   duplicate key anywhere, 401 bad signature or timestamp, 503 while starting without keys,
-  before the plugin has started, while it restarts after a crash or a failed ping, or while shutting down; 400 for a
+  before the plugin has started, while it restarts after a crash or a failed ping, while shutting down, or when a body
+  doesn't arrive in time (`body-timeout`, below); 400 for a
   `ccf-effector-protocol` other than 1 (`unsupported-protocol`) or a body that can't be read or parsed
   (`unreadable-body`, `malformed-body`), 413 for a body over 10 MiB, 422 for an unknown event `type`, and 200
   `{"status":"duplicate"}` for a `webhook-id` it accepted in the last 10 minutes), `GET /healthz`, `GET /readyz` and

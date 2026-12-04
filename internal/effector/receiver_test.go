@@ -628,6 +628,52 @@ func TestReceiver_StalledBodiesAreCutOffAtTheDeadline(t *testing.T) {
 	}
 }
 
+// TestReceiver_ABodyPastItsDeadlineIsRetried: a delivery whose body doesn't arrive within
+// the deadline (a slow network) is answered 503 body-timeout, which the API retries; a body
+// that can't be read for another reason (a malformed chunked encoding) is still 400.
+func TestReceiver_ABodyPastItsDeadlineIsRetried(t *testing.T) {
+	s := newTestSigner(t)
+	v := &Verifier{}
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+	rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: v, bodyGrace: 300 * time.Millisecond}
+	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		rc.Shutdown(ctx)
+	})
+	answer := func(t *testing.T, req string) (int, string) {
+		t.Helper()
+		c, err := net.Dial("tcp", rc.Addr().String())
+		require.NoError(t, err)
+		defer c.Close()
+		_, err = io.WriteString(c, req)
+		require.NoError(t, err)
+		require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
+		resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		var body map[string]string
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		return resp.StatusCode, body["error"]
+	}
+	for name, req := range map[string]string{
+		"stalled":         forgedHead(0, "Content-Length: 1000\r\n") + "x",
+		"stalled chunked": forgedHead(1, "Transfer-Encoding: chunked\r\n") + "1\r\nx\r\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, reason := answer(t, req)
+			assert.Equal(t, http.StatusServiceUnavailable, code)
+			assert.Equal(t, "body-timeout", reason)
+		})
+	}
+	t.Run("malformed", func(t *testing.T) {
+		code, reason := answer(t, forgedHead(2, "Transfer-Encoding: chunked\r\n")+"zz\r\nx\r\n")
+		assert.Equal(t, http.StatusBadRequest, code)
+		assert.Equal(t, "unreadable-body", reason)
+	})
+}
+
 // TestReceiver_RequestsWithoutAVerifiedDeliveryDontHoldTheCap: DefaultMaxConnections
 // connections, each with a request in progress that dribbles its body but carries no
 // verified delivery (an unsigned delivery, answered 401 unread while the server reads the
