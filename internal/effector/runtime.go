@@ -17,9 +17,11 @@ import (
 	"github.com/hashicorp/go-hclog"
 )
 
-// Reporter sends a result for one generation of an effect to the API.
+// Reporter sends a result for one generation of an effect to the API. observedAt is when
+// the plugin saw the status (its call returned, or it reported through the helper), the
+// same on every attempt.
 type Reporter interface {
-	Report(ctx context.Context, effectID string, generation int64, result *proto.Result) error
+	Report(ctx context.Context, effectID string, generation int64, result *proto.Result, observedAt time.Time) error
 }
 
 // ErrStaleReport is returned (wrapped) by a Reporter when the API already has a status for a
@@ -107,7 +109,13 @@ type Runtime struct {
 	outbox      atomic.Pointer[outbox]
 	patterns    sync.Map     // value_pattern -> *targets.ValuePattern (nil when it doesn't compile)
 	lastContact atomic.Int64 // unix nanoseconds of the last successful API call
-	bg          sync.WaitGroup
+
+	// bg counts background goroutines; Shutdown waits for them. Start them with
+	// goBackground: bgMu makes its "not closing, then bg.Add" atomic with Shutdown setting
+	// closing before bg.Wait, so no Add can race the Wait. It is not mu, which Shutdown
+	// holds while it waits.
+	bgMu sync.Mutex
+	bg   sync.WaitGroup
 }
 
 var _ Deliveries = (*Runtime)(nil)
@@ -203,7 +211,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 		return r.update(ctx, cfg)
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
-	r.closing.Store(false)
+	r.setClosing(false)
 	r.fetched.Store(false)
 	r.outbox.Store(newOutbox(r, r.ctx))
 	for _, name := range sortedKeys(cfg.Plugins) {
@@ -221,12 +229,31 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	r.started.Store(true)
+	r.goBackground(func() { r.bootstrap(r.ctx) })
+	return nil
+}
+
+// goBackground runs fn in a goroutine Shutdown waits for, unless the runtime is closing
+// (false: fn doesn't run).
+func (r *Runtime) goBackground(fn func()) bool {
+	r.bgMu.Lock()
+	defer r.bgMu.Unlock()
+	if r.closing.Load() {
+		return false
+	}
 	r.bg.Add(1)
 	go func() {
 		defer r.bg.Done()
-		r.bootstrap(r.ctx)
+		fn()
 	}()
-	return nil
+	return true
+}
+
+// setClosing sets closing under bgMu (see goBackground).
+func (r *Runtime) setClosing(closing bool) {
+	r.bgMu.Lock()
+	r.closing.Store(closing)
+	r.bgMu.Unlock()
 }
 
 // startPlugin starts spec's process and its queue (paused when paused is true).
@@ -309,7 +336,7 @@ func (r *Runtime) Shutdown(ctx context.Context) {
 	if !r.started.Load() {
 		return
 	}
-	r.closing.Store(true)
+	r.setClosing(true)
 	r.ready.Store(false)
 	r.stopAllLocked(ctx)
 	r.stopServices(ctx)

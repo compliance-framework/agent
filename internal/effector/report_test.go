@@ -30,7 +30,7 @@ type reportAttempt struct {
 	res *proto.Result
 }
 
-func (r *funcReporter) Report(_ context.Context, id string, gen int64, res *proto.Result) error {
+func (r *funcReporter) Report(_ context.Context, id string, gen int64, res *proto.Result, _ time.Time) error {
 	r.mu.Lock()
 	r.attempts = append(r.attempts, reportAttempt{id, gen, res})
 	n := len(r.attempts)

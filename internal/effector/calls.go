@@ -22,8 +22,9 @@ func failedResult(message string) *proto.Result {
 }
 
 // callEffect calls Apply or Clear for e with req and the plugin's apply timeout. Errors
-// and timeouts become failed results ("timeout" for a timeout).
-func callEffect(ctx context.Context, client Plugin, spec *PluginSpec, e *Entry, req *proto.EffectRequest, m *Metrics) *proto.Result {
+// and timeouts become failed results ("timeout" for a timeout); the call's error is
+// returned too, so the caller can tell a plugin process that is gone (Supervisor.Gone).
+func callEffect(ctx context.Context, client Plugin, spec *PluginSpec, e *Entry, req *proto.EffectRequest, m *Metrics) (*proto.Result, error) {
 	method := e.Method()
 	cctx, cancel := context.WithTimeout(ctx, spec.ApplyTimeout)
 	defer cancel()
@@ -37,14 +38,18 @@ func callEffect(ctx context.Context, client Plugin, spec *PluginSpec, e *Entry, 
 	}
 	res = normalizeResult(cctx, res, err)
 	m.call(spec.Name, method, res.GetStatus(), time.Since(start))
-	return res
+	return res, err
 }
 
-// normalizeResult turns a call's outcome into a Result a report can carry.
+// normalizeResult turns a call's outcome into a Result a report can carry. An Unavailable
+// error's text is not passed on: it is gRPC's transport error, with the plugin's local socket
+// path, when the connection failed.
 func normalizeResult(ctx context.Context, res *proto.Result, err error) *proto.Result {
 	switch {
 	case err != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || status.Code(err) == codes.DeadlineExceeded):
 		return failedResult("timeout")
+	case status.Code(err) == codes.Unavailable:
+		return failedResult("the plugin is unavailable")
 	case err != nil:
 		return failedResult(status.Convert(err).Message())
 	case res == nil:

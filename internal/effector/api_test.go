@@ -8,11 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/sdk"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
@@ -32,6 +36,9 @@ type fakeAPI struct {
 	statuses     []string // "id:gen:status"
 	statusBodies []map[string]any
 	resync       bool
+	// answers scripts the status route per effect ID: the HTTP status of each attempt in
+	// turn, 204 once used up; 0 closes the connection (a network error).
+	answers map[string][]int
 }
 
 func (f *fakeAPI) handler() http.Handler {
@@ -54,7 +61,7 @@ func (f *fakeAPI) handler() http.Handler {
 	mux.HandleFunc("GET /api/agent/effects", func(w http.ResponseWriter, r *http.Request) {
 		f.checkAuth(r)
 		f.mu.Lock()
-		all := append([]map[string]any(nil), f.effects...)
+		all := append([]map[string]any{}, f.effects...)
 		f.mu.Unlock()
 		// Two pages: one effect on the first, the rest on the second.
 		page, next := all, ""
@@ -77,12 +84,25 @@ func (f *fakeAPI) handler() http.Handler {
 		f.mu.Lock()
 		f.statuses = append(f.statuses, id+":"+strconv.Itoa(int(body["generation"].(float64)))+":"+body["status"].(string))
 		f.statusBodies = append(f.statusBodies, body)
-		f.mu.Unlock()
-		if id == "conflict" {
-			w.WriteHeader(http.StatusConflict)
-			return
+		code := http.StatusNoContent
+		if script := f.answers[id]; len(script) > 0 {
+			code, f.answers[id] = script[0], script[1:]
 		}
-		w.WriteHeader(http.StatusNoContent)
+		f.mu.Unlock()
+		switch {
+		case id == "conflict":
+			w.WriteHeader(http.StatusConflict)
+		case code == 0:
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err == nil {
+				_ = conn.Close()
+			}
+		case code >= 300:
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"errors":{"body":"refused"}}`))
+		default:
+			w.WriteHeader(code)
+		}
 	})
 	mux.HandleFunc("POST /api/agent/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
@@ -300,4 +320,147 @@ func TestSDKAPI_ListAllEffectsRaw(t *testing.T) {
 	_, err = api.ListAllEffectsRaw(t.Context(), "", "broken")
 	var statusErr *sdk.APIStatusError
 	assert.ErrorAs(t, err, &statusErr)
+}
+
+// nopAPI answers every call at once with nothing.
+type nopAPI struct{}
+
+func (nopAPI) Register(context.Context, uuid.UUID, sdktypes.EffectorRegistration) (*sdktypes.EffectorRegistrationResult, error) {
+	return &sdktypes.EffectorRegistrationResult{Revision: 1}, nil
+}
+
+func (nopAPI) ListAllEffects(context.Context, string, string) ([]sdktypes.Effect, error) {
+	return nil, nil
+}
+
+func (nopAPI) ReportStatus(context.Context, string, sdktypes.EffectStatusReport) error { return nil }
+
+// TestRuntime_ResyncDuringShutdown: heartbeats asking for a resync while Shutdown waits for
+// the background work neither race (-race) nor panic ("WaitGroup is reused before previous
+// Wait has returned").
+func TestRuntime_ResyncDuringShutdown(t *testing.T) {
+	resync := &sdktypes.HeartbeatResponse{Effector: &sdktypes.EffectorHeartbeatResponse{Resync: true}}
+	for range 100 {
+		r := New(Options{Launcher: &fakeLauncher{plugin: &fakePlugin{}}, API: func() API { return nopAPI{} },
+			SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: time.Millisecond})
+		require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+		waitUntil(t, "ready", r.Ready)
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					r.HandleHeartbeat(resync)
+				}
+			}
+		}()
+		r.Shutdown(context.Background())
+		close(stop)
+		<-done
+		assert.False(t, r.Running())
+	}
+}
+
+// TestOutbox_ObservedAtIsWhenThePluginSawIt: observed-at is when the plugin returned the
+// status, on every attempt: a retry doesn't move it to the time the report was sent.
+func TestOutbox_ObservedAtIsWhenThePluginSawIt(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t), answers: map[string][]int{"e1": {http.StatusServiceUnavailable}}}
+	var mu sync.Mutex
+	var returned time.Time
+	p := &fakePlugin{apply: func(context.Context, map[string]any) (*proto.Result, error) {
+		mu.Lock()
+		returned = time.Now()
+		mu.Unlock()
+		return &proto.Result{Status: ef.StatusApplied}, nil
+	}}
+	r, _ := newAPIRuntime(t, p, f, Options{SkipListenerForTests: true, ReportRetryBase: 300 * time.Millisecond})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "the retry", func() bool { return countPrefix(f.Statuses(), "e1:1:applied") == 2 })
+	var observed []time.Time
+	f.mu.Lock()
+	for i, s := range f.statuses {
+		if strings.HasPrefix(s, "e1:") {
+			at, err := time.Parse(time.RFC3339Nano, f.statusBodies[i]["observed-at"].(string))
+			require.NoError(t, err)
+			observed = append(observed, at)
+		}
+	}
+	f.mu.Unlock()
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, observed, 2)
+	assert.True(t, observed[0].Equal(observed[1]), "the retry carries the first attempt's observed-at: %v", observed)
+	assert.WithinDuration(t, returned, observed[1], 100*time.Millisecond, "observed-at is when the plugin returned")
+}
+
+// TestOutbox_APIAnswers: what the outbox does with each answer of the API's status route
+// (through the sdk client): a report the API can never take (400, 422) is dropped without
+// holding up other effects; 404 and 409 mean the API is done with that generation (404 drops
+// the effect, 409 drops it when the status is final); 401 and 403 (token, inactive agent,
+// revoked or expired key), 429, 5xx and network errors are retried with backoff until the
+// API takes the report.
+func TestOutbox_APIAnswers(t *testing.T) {
+	const (
+		dropped = "dropped"
+		retried = "retried"
+	)
+	cases := []struct {
+		name       string
+		answers    []int
+		transition string
+		state      string
+		outcome    string
+		held       bool // the effect is still held afterwards
+	}{
+		{"400", []int{http.StatusBadRequest}, "activated", "active", dropped, true},
+		{"422", []int{http.StatusUnprocessableEntity}, "activated", "active", dropped, true},
+		{"404", []int{http.StatusNotFound}, "activated", "active", dropped, false},
+		{"409 not final", []int{http.StatusConflict}, "activated", "active", dropped, true},
+		{"409 final", []int{http.StatusConflict}, "finished", "finished", dropped, false},
+		// The sdk refreshes the token once on a 401 and repeats the request.
+		{"401", []int{http.StatusUnauthorized, http.StatusUnauthorized}, "activated", "active", retried, true},
+		{"403", []int{http.StatusForbidden}, "activated", "active", retried, true},
+		{"429", []int{http.StatusTooManyRequests, http.StatusTooManyRequests}, "activated", "active", retried, true},
+		{"500", []int{http.StatusInternalServerError}, "activated", "active", retried, true},
+		{"503", []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable}, "activated", "active", retried, true},
+		{"network error", []int{0}, "activated", "active", retried, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeAPI{t: t, signer: newTestSigner(t), answers: map[string][]int{"e1": slices.Clone(tc.answers)}}
+			r, _ := newAPIRuntime(t, &fakePlugin{}, f, Options{SkipListenerForTests: true, ReportRetryBase: 10 * time.Millisecond, ReportRetryMax: 20 * time.Millisecond})
+			require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+			waitUntil(t, "ready", r.Ready)
+			attempts := func(id string) int { return countPrefix(f.Statuses(), id+":1:applied") }
+
+			require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, tc.transition, tc.state, "slack-channel:#platform-a")).Status)
+			require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("other", 1, "activated", "active", "slack-channel:#platform-b")).Status)
+			waitUntil(t, "the other effect's report accepted", func() bool {
+				e, ok := r.Store().Get("other")
+				return ok && !e.Behind()
+			})
+			switch tc.outcome {
+			case dropped:
+				waitUntil(t, "an attempt", func() bool { return attempts("e1") >= 1 })
+				time.Sleep(150 * time.Millisecond) // many retry intervals
+				assert.Equal(t, 1, attempts("e1"), "sent once: %v", f.Statuses())
+				if e, ok := r.Store().Get("e1"); ok {
+					assert.True(t, e.Behind(), "a dropped report is not merged")
+				}
+			case retried:
+				waitUntil(t, "retried until accepted", func() bool { return attempts("e1") == len(tc.answers)+1 })
+				e, ok := r.Store().Get("e1")
+				require.True(t, ok)
+				waitUntil(t, "merged", func() bool { e, _ = r.Store().Get("e1"); return !e.Behind() })
+			}
+			_, held := r.Store().Get("e1")
+			assert.Equal(t, tc.held, held)
+		})
+	}
 }

@@ -90,8 +90,9 @@ func TestSupervisor_RealPluginCrashAndRestart(t *testing.T) {
 }
 
 // TestRuntime_RealPluginCrashRestartReplay: through the runtime, a real plugin process
-// crashes on its first Apply; the supervisor restarts it, the effect is replayed, and the
-// plugin's asynchronous ReportStatus reaches the reporter through the helper.
+// crashes on its first Apply. The failed call wakes the watcher (its interval is an hour
+// here) and is not reported; the supervisor restarts the plugin, the effect is replayed, and
+// the plugin's asynchronous ReportStatus reaches the reporter through the helper.
 func TestRuntime_RealPluginCrashRestartReplay(t *testing.T) {
 	bin := buildFakePlugin(t)
 	block, plugins := testPluginConfig()
@@ -103,7 +104,7 @@ func TestRuntime_RealPluginCrashRestartReplay(t *testing.T) {
 	r := New(Options{
 		Reporter:               rep,
 		RestartBase:            50 * time.Millisecond,
-		CheckInterval:          50 * time.Millisecond,
+		CheckInterval:          time.Hour,
 		DisableReconcileTimers: true,
 		SkipListenerForTests:   true,
 	})
@@ -117,4 +118,5 @@ func TestRuntime_RealPluginCrashRestartReplay(t *testing.T) {
 		require.True(t, time.Now().Before(deadline), "reports = %v", rep.Reports())
 		time.Sleep(20 * time.Millisecond)
 	}
+	assert.Zero(t, countPrefix(rep.Reports(), "e1:3:failed"), "the crash is not the effect's failure: %v", rep.Reports())
 }

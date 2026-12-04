@@ -10,6 +10,8 @@ import (
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // newTestSupervisor returns a supervisor over a fakeLauncher with fast restarts, recording
@@ -237,4 +239,45 @@ func countCalls(calls []string, want string) int {
 		}
 	}
 	return n
+}
+
+// TestSupervisor_ExitedProcessIsNotReady: a process that exited is not ready before the
+// watcher's next check (an hour away here). Client and Ready say so at once and wake the
+// watcher, which restarts it.
+func TestSupervisor_ExitedProcessIsNotReady(t *testing.T) {
+	s, l, restarted := newTestSupervisor(t, &fakePlugin{})
+	s.CheckInterval = time.Hour
+	require.NoError(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]))
+	require.True(t, s.Ready("slack"))
+
+	l.lastProc().exited.Store(true) // the process died; the watcher hasn't looked yet
+	assert.False(t, s.Ready("slack"))
+	_, err := s.Client("slack")
+	assert.ErrorIs(t, err, ErrPluginUnavailable)
+	waitUntil(t, "restarted", func() bool { return len(restarted()) == 1 && s.Ready("slack") })
+	assert.Equal(t, 2, l.Launches())
+}
+
+// TestSupervisor_Gone: only a gRPC Unavailable from a process that is gone (exited, not
+// answering a ping, stopped or replaced) is a gone process; the plugin's own errors are not.
+func TestSupervisor_Gone(t *testing.T) {
+	unavailable := status.Error(codes.Unavailable, "error reading from server: EOF")
+	s, l, restarted := newTestSupervisor(t, &fakePlugin{})
+	s.CheckInterval = time.Hour
+	require.NoError(t, s.Start(t.Context(), testConfig(t).Plugins["slack"]))
+	client, err := s.Client("slack")
+	require.NoError(t, err)
+
+	assert.False(t, s.Gone("slack", client, nil))
+	assert.False(t, s.Gone("slack", client, unavailable), "the process answers pings: the plugin's answer")
+	l.lastProc().exited.Store(true)
+	assert.False(t, s.Gone("slack", client, status.Error(codes.Unknown, "provider down")), "not a transport error")
+	assert.False(t, s.Gone("slack", client, errors.New("plain")))
+	assert.True(t, s.Gone("slack", client, unavailable), "Unavailable from an exited process")
+	waitUntil(t, "restarted by the wake", func() bool { return len(restarted()) == 1 })
+
+	other := &fakePlugin{}
+	assert.True(t, s.Gone("slack", other, unavailable), "a client the supervisor has replaced")
+	s.Stop("slack")
+	assert.True(t, s.Gone("slack", client, unavailable), "a stopped plugin")
 }

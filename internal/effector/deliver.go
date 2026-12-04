@@ -24,7 +24,8 @@ func (r *Runtime) effectRequest(a *ActionSpec, e *Entry) (*proto.EffectRequest, 
 }
 
 // execFor returns the queue's exec function for a plugin: call Apply or Clear for the
-// task's generation and report the result. A failed state effect is retried.
+// task's generation and report the result. A failed state effect is retried, and so is a
+// call whose plugin process was gone (not reported).
 func (r *Runtime) execFor(plugin string) ExecFunc {
 	return func(ctx context.Context, t Task) bool {
 		e, ok := r.store.Get(t.EffectID)
@@ -55,7 +56,16 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 			r.report(e, failedResult(err.Error()))
 			return false
 		}
-		res := callEffect(ctx, client, rt.spec.Load(), e, req, r.metrics)
+		res, err := callEffect(ctx, client, rt.spec.Load(), e, req, r.metrics)
+		if r.sup.Gone(plugin, client, err) {
+			// The process died under the call (a crash, or a kill by a restart): the call
+			// says nothing about the effect, so nothing is reported. The restart's replay
+			// delivers it again, and so does the retry when the process was replaced
+			// without a replay (a configuration change).
+			r.logger.Warn("Effector plugin process gone during a call; the effect is delivered again once it is back",
+				"plugin", plugin, "effect", e.ID(), "generation", e.Generation())
+			return true
+		}
 		r.report(e, res)
 		return res.GetStatus() == ef.StatusFailed && !e.IsEvent()
 	}

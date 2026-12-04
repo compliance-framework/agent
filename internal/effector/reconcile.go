@@ -119,11 +119,7 @@ func (r *Runtime) onRestart(plugin string) {
 		return
 	}
 	r.logger.Info("Effector plugin restarted; replaying its effects", "plugin", plugin)
-	r.bg.Add(1)
-	go func() {
-		defer r.bg.Done()
-		r.replay(r.ctx, plugin, rt)
-	}()
+	r.goBackground(func() { r.replay(r.ctx, plugin, rt) })
 }
 
 // replay queues every held effect of the plugin, waits for the queue, then reconciles.
