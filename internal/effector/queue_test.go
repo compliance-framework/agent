@@ -205,3 +205,27 @@ func TestQueue_EnqueueOwedLeavesCallsInHand(t *testing.T) {
 	defer mu.Unlock()
 	assert.Equal(t, map[Task]int{{"e1", 1}: 1, {"e1", 2}: 1, {"e2", 1}: 1, {"e3", 1}: 1, {"e4", 1}: 1}, runs)
 }
+
+// TestQueue_StoppedQueueIsIdle: once stopped, a queue is idle for WaitIdle and Drain, and
+// Stop wakes their waiters, though it still holds a queued task it will never run (Y5).
+func TestQueue_StoppedQueueIsIdle(t *testing.T) {
+	release := make(chan struct{})
+	q := newQueue(t.Context(), 1, func(context.Context, Task) bool { <-release; return false }, &sync.RWMutex{})
+	q.Enqueue(Task{"e1", 1}) // runs, blocks
+	q.Enqueue(Task{"e2", 1}) // queued
+	idle := make(chan bool, 1)
+	go func() { idle <- q.WaitIdle(t.Context()) }()
+	q.Pause()
+	q.Stop()
+	select {
+	case ok := <-idle:
+		assert.True(t, ok)
+	case <-time.After(5 * time.Second):
+		t.Fatal("WaitIdle didn't return for the stopped queue")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	assert.True(t, q.Drain(ctx), "Drain waited for the stopped queue's call")
+	close(release)
+	assert.Len(t, q.Pending(), 1, "e2 is never run")
+}

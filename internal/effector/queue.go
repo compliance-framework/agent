@@ -246,14 +246,20 @@ func (q *queue) waitFor(ctx context.Context, cond func() bool) bool {
 	}
 }
 
-// Drain waits until no call is in flight (queued calls stay queued while paused).
+// Drain waits until no call is in flight (queued calls stay queued while paused), or the
+// queue is stopped.
 func (q *queue) Drain(ctx context.Context) bool {
-	return q.waitFor(ctx, func() bool { return q.running == 0 })
+	return q.waitFor(ctx, func() bool { return q.stopped || q.running == 0 })
 }
 
-// WaitIdle waits until no call is in flight or queued. Scheduled retries don't count.
+// WaitIdle waits until no call is in flight or queued, or the queue is stopped: a stopped
+// queue never runs what it still holds (a removed plugin's), so waiting for it would never
+// end. Scheduled retries don't count.
 func (q *queue) WaitIdle(ctx context.Context) bool {
 	return q.waitFor(ctx, func() bool {
+		if q.stopped {
+			return true
+		}
 		if q.running > 0 {
 			return false
 		}
@@ -266,7 +272,8 @@ func (q *queue) WaitIdle(ctx context.Context) bool {
 	})
 }
 
-// Stop stops the queue: no new calls, retries cancelled. In-flight calls finish.
+// Stop stops the queue: no new calls, retries cancelled, and WaitIdle and Drain return.
+// In-flight calls finish.
 func (q *queue) Stop() {
 	q.mu.Lock()
 	defer q.mu.Unlock()

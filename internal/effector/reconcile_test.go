@@ -670,3 +670,96 @@ func TestRuntime_ReconcileInFlightFinishesBeforeTheKill(t *testing.T) {
 		})
 	}
 }
+
+// listAPI lists docs; while gate is open (not nil), the list waits for it to close.
+type listAPI struct {
+	nopAPI
+	mu    sync.Mutex
+	gate  chan struct{}
+	docs  []json.RawMessage
+	lists atomic.Int32
+}
+
+func (a *listAPI) ListAllEffectsRaw(ctx context.Context, _, _ string) ([]json.RawMessage, error) {
+	a.lists.Add(1)
+	a.mu.Lock()
+	gate := a.gate
+	a.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return slices.Clone(a.docs), nil
+}
+
+// TestRuntime_RemovingAPluginDoesntHangStartupOrAResync: a configuration change removing a
+// plugin with calls queued while startup or a resync waits for its queue lets them go on:
+// the stopped queue is idle (Y5). Startup then reports ready, and later resyncs run.
+func TestRuntime_RemovingAPluginDoesntHangStartupOrAResync(t *testing.T) {
+	setup := func(t *testing.T, api *listAPI) (*Runtime, *fakePlugin) {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+		p := &fakePlugin{apply: func(ctx context.Context, doc map[string]any) (*proto.Result, error) {
+			if doc["id"] == "e1" {
+				select {
+				case <-release:
+				case <-ctx.Done():
+				}
+			}
+			return &proto.Result{Status: ef.StatusApplied}, nil
+		}}
+		r := New(Options{Launcher: &fakeLauncher{plugin: p}, Reporter: &recordingReporter{}, API: func() API { return api },
+			SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: 10 * time.Millisecond,
+			DrainTimeoutOverride: 100 * time.Millisecond})
+		t.Cleanup(func() { r.Shutdown(context.Background()) })
+		cfg := y8Config(t, true, nil)
+		cfg.Plugins["slack"].MaxConcurrency = 1
+		require.NoError(t, r.Apply(t.Context(), cfg))
+		return r, p
+	}
+	deliver := func(t *testing.T, r *Runtime, p *fakePlugin) {
+		for _, id := range []string{"e1", "e2"} { // e1 runs and blocks, e2 is queued behind it
+			require.Equal(t, http.StatusAccepted, r.Accept(effectDoc(id, 1, "activated", "active", "slack-channel:#platform-a")).Status)
+		}
+	}
+	withoutSlack := func(t *testing.T) *Config {
+		return y8Config(t, true, func(plugins map[string]*agentconfig.Plugin) { delete(plugins, "slack") })
+	}
+
+	t.Run("startup", func(t *testing.T) {
+		api := &listAPI{gate: make(chan struct{})}
+		r, p := setup(t, api)
+		waitUntil(t, "the startup fetch", func() bool { return api.lists.Load() == 1 })
+		deliver(t, r, p)
+		close(api.gate)
+		waitUntil(t, "e1 running", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 1 })
+		time.Sleep(20 * time.Millisecond) // bootstrap waits for slack's queue
+		require.NoError(t, r.Apply(t.Context(), withoutSlack(t)))
+		waitUntil(t, "ready", r.Ready)
+	})
+
+	t.Run("resync", func(t *testing.T) {
+		api := &listAPI{}
+		r, p := setup(t, api)
+		waitUntil(t, "ready", r.Ready)
+		deliver(t, r, p)
+		api.mu.Lock()
+		for _, id := range []string{"e1", "e2"} {
+			api.docs = append(api.docs, effectDoc(id, 1, "activated", "active", "slack-channel:#platform-a").Doc)
+		}
+		api.mu.Unlock()
+		waitUntil(t, "e1 running", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 1 })
+		r.Resync()
+		waitUntil(t, "the resync's fetch", func() bool { return api.lists.Load() == 2 })
+		time.Sleep(20 * time.Millisecond) // the resync waits for slack's queue
+		require.NoError(t, r.Apply(t.Context(), withoutSlack(t)))
+		waitUntil(t, "the resync done", func() bool { return !r.apiState.resyncing.Load() })
+		r.Resync()
+		waitUntil(t, "a later resync's fetch", func() bool { return api.lists.Load() == 3 })
+	})
+}
