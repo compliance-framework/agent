@@ -425,6 +425,28 @@ func TestRuntime_NoReconcileBeforeTheStartupFetch(t *testing.T) {
 	}
 }
 
+// TestRuntime_PluginAddedAfterStartupIsReleased: a plugin a configuration change adds after
+// startup step 4 starts with its queue released (bootstrap released the others before it
+// existed), so its deliveries are applied, as the existing plugin's still are.
+func TestRuntime_PluginAddedAfterStartupIsReleased(t *testing.T) {
+	p := &fakePlugin{}
+	r, _ := newTestRuntime(t, p, &recordingReporter{})
+	block, plugins := testPluginConfig()
+	plugins["other"] = &agentconfig.Plugin{Type: agentconfig.PluginTypeEffector, Source: "./fake", Actions: map[string]agentconfig.Action{
+		"notify-other": {Effect: "notify", Targets: agentconfig.ActionTargets{Include: []string{"slack-channel:#other-*"}}},
+	}}
+	cfg, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Apply(t.Context(), cfg))
+
+	e := effectDoc("e-added", 1, "activated", "active", "slack-channel:#other-a")
+	e.Effect.Action.EffectorAction = "notify-other"
+	require.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(e))
+	waitUntil(t, "the added plugin's delivery applied", func() bool { return countPrefix(p.Calls(), "Apply:e-added:1") == 1 })
+	require.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(effectDoc("e-slack", 1, "activated", "active", "slack-channel:#platform-a")))
+	waitUntil(t, "the existing plugin's delivery applied", func() bool { return countPrefix(p.Calls(), "Apply:e-slack:1") == 1 })
+}
+
 // TestRuntime_ConfigChangeDuringStartupFetchKeepsQueuesHeld: deliveries accepted while the
 // startup fetch runs are processed after it (startup step 4), even when a configuration
 // change restarts their plugin, or adds a plugin, before it finishes.
