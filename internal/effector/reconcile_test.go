@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -279,6 +281,38 @@ func TestRuntime_ReconcileIntervalChange(t *testing.T) {
 	faster.Plugins["slack"].ReconcileInterval = 20 * time.Millisecond
 	require.NoError(t, r.Apply(t.Context(), faster))
 	waitUntil(t, "timer reconciles", func() bool { return countPrefix(p.Calls(), "Reconcile") >= 3 })
+}
+
+// TestRuntime_ReconcileTimerEndsWithItsRun: a plugin's reconcile timer is background work
+// on its own run's ctx. Apply/Shutdown cycles with the default interval don't race the next
+// Apply's ctx (-race), no timer outlives Shutdown, and removing a plugin stops its timer (Y6).
+func TestRuntime_ReconcileTimerEndsWithItsRun(t *testing.T) {
+	timers := func() int {
+		buf := make([]byte, 1<<20)
+		for {
+			n := runtime.Stack(buf, true)
+			if n < len(buf) {
+				return strings.Count(string(buf[:n]), ").reconcileTimer(")
+			}
+			buf = make([]byte, 2*len(buf))
+		}
+	}
+	base := timers()
+	r := New(Options{Launcher: &fakeLauncher{plugin: &fakePlugin{}}, Reporter: &recordingReporter{}, SkipListenerForTests: true})
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	for range 50 {
+		require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+		waitUntil(t, "ready", r.Ready)
+		assert.Equal(t, base+1, timers())
+		r.Shutdown(context.Background())
+		require.Equal(t, base, timers(), "a reconcile timer outlived Shutdown")
+	}
+
+	require.NoError(t, r.Apply(t.Context(), y8Config(t, true, nil)))
+	waitUntil(t, "ready", r.Ready)
+	assert.Equal(t, base+2, timers())
+	require.NoError(t, r.Apply(t.Context(), y8Config(t, true, func(plugins map[string]*agentconfig.Plugin) { delete(plugins, "other") })))
+	waitUntil(t, "the removed plugin's timer stopped", func() bool { return timers() == base+1 })
 }
 
 // TestRuntime_InvalidRuleParamsAreNotReconciled: a held effect whose rule params don't

@@ -75,9 +75,10 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 	}
 }
 
-// reconcileTimer runs Reconcile every reconcile_interval once the runtime is ready. A
-// changed interval (setSpec) resets the ticker.
-func (r *Runtime) reconcileTimer(plugin string, rt *pluginRT) {
+// reconcileTimer runs Reconcile every reconcile_interval once the runtime is ready, until
+// the plugin is removed or ctx (the run's) is done. A changed interval (setSpec) resets the
+// ticker.
+func (r *Runtime) reconcileTimer(ctx context.Context, plugin string, rt *pluginRT) {
 	interval := rt.spec.Load().ReconcileInterval
 	var ticker *time.Ticker
 	var tick <-chan time.Time
@@ -101,7 +102,7 @@ func (r *Runtime) reconcileTimer(plugin string, rt *pluginRT) {
 		select {
 		case <-rt.stop:
 			return
-		case <-r.ctx.Done():
+		case <-ctx.Done():
 			return
 		case <-rt.specChanged:
 			if next := rt.spec.Load().ReconcileInterval; next != interval {
@@ -111,7 +112,7 @@ func (r *Runtime) reconcileTimer(plugin string, rt *pluginRT) {
 			}
 		case <-tick:
 			if r.Ready() && !rt.changing.Load() {
-				r.Reconcile(r.ctx, plugin, false)
+				r.Reconcile(ctx, plugin, false)
 			}
 		}
 	}

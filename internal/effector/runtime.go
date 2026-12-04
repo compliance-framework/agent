@@ -294,10 +294,10 @@ func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec) error {
 		return err
 	}
 	if !r.opts.DisableReconcileTimers {
-		go func() {
-			defer recoverPanic(r.logger, "reconcile timer", nil)
-			r.reconcileTimer(spec.Name, rt)
-		}()
+		// Tracked, so Shutdown waits for it, and on this run's ctx: the next Apply replaces
+		// r.ctx. It stops when the plugin is removed (rt.stop) or the runtime shuts down.
+		ctx := r.ctx
+		r.goBackground(func() { r.reconcileTimer(ctx, spec.Name, rt) })
 	}
 	return nil
 }
