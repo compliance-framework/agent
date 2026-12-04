@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -362,6 +363,41 @@ func TestRuntime_ResyncDuringShutdown(t *testing.T) {
 		<-done
 		assert.False(t, r.Running())
 	}
+}
+
+// listingAPI counts the effects lists (one per startup fetch or resync).
+type listingAPI struct {
+	nopAPI
+	lists atomic.Int32
+}
+
+func (a *listingAPI) ListAllEffects(context.Context, string, string) ([]sdktypes.Effect, error) {
+	a.lists.Add(1)
+	return nil, nil
+}
+
+// TestRuntime_ResyncRefusedWhileClosingRunsAfterRestart: a resync refused because the
+// runtime is shutting down doesn't leave its in-progress flag set, so once the runtime is
+// started again a resync runs.
+func TestRuntime_ResyncRefusedWhileClosingRunsAfterRestart(t *testing.T) {
+	resync := &sdktypes.HeartbeatResponse{Effector: &sdktypes.EffectorHeartbeatResponse{Resync: true}}
+	api := &listingAPI{}
+	r := New(Options{Launcher: &fakeLauncher{plugin: &fakePlugin{}}, API: func() API { return api },
+		SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: time.Millisecond})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+
+	// Shutting down: the resync is refused (no new background work), then Shutdown runs.
+	r.StopAccepting()
+	r.HandleHeartbeat(resync)
+	r.Shutdown(context.Background())
+
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	waitUntil(t, "ready after the restart", r.Ready)
+	before := api.lists.Load()
+	r.HandleHeartbeat(resync)
+	waitUntil(t, "the resync to fetch the effects", func() bool { return api.lists.Load() > before })
 }
 
 // TestOutbox_ObservedAtIsWhenThePluginSawIt: observed-at is when the plugin returned the
