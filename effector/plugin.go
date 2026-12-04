@@ -13,10 +13,10 @@
 // never a delivery body wrapping it. Read the target from it as given (target.identity,
 // target.scheme, target.value): don't unwrap an "effect" member. The agent checks that
 // target against the operator's config before calling the plugin, and refuses a document
-// with a top-level "effect" member in any letter case ("Effect" too: encoding/json matches
-// field names case-insensitively), or with an object holding two keys equal under case
-// folding ("target" and "Target", or an exact duplicate), since parsers disagree on which
-// one wins.
+// with a top-level "effect" member whose value is an object, in any letter case ("Effect"
+// too: encoding/json matches field names case-insensitively), or with an object holding
+// two keys equal under case folding ("target" and "Target", or an exact duplicate), since
+// parsers disagree on which one wins.
 //
 // Refs and links: the applied block of an effect document carries the refs (merged key by
 // key, a null value removing the key) and the links the plugin returned for the effect from

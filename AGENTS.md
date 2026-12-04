@@ -139,8 +139,8 @@ change here must keep working with them.
   body wrapping it. Plugins must read the target from it as given, without unwrapping an
   `"effect"` member: the agent checks that target, and refuses (403 `target-mismatch`, or,
   when fetched, held and reported failed, never passed to the plugin) a document with a
-  top-level `"effect"` member in any letter case (encoding/json matches `"Effect"` to an
-  `effect` field). It also refuses a document with an object holding two keys equal under
+  top-level `"effect"` member whose value is an object, in any letter case (encoding/json
+  matches `"Effect"` to an `effect` field). It also refuses a document with an object holding two keys equal under
   case folding, anywhere (`target` and `Target`, or an exact duplicate): parsers disagree
   on which one wins.
 - `applied.refs` and `applied.links` in an effect document are untrusted: data round-tripped

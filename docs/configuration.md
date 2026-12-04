@@ -395,7 +395,7 @@ What the agent does with them:
   effect refused: an `action.effect` other than the action's `effect` (`effect-mismatch`), a `rule.kind` outside the
   action's `rule_kinds` or, without them, the kinds the plugin declares for the effect (`rule-kind-not-allowed`), a
   target outside the action's allowlist, not matching its scheme's value pattern, an effect document with
-  a top-level `effect` member in any letter case, or one with an object holding two keys equal but for letter case
+  a top-level `effect` object in any letter case, or one with an object holding two keys equal but for letter case
   (`target` and `Target`, or an exact duplicate), anywhere, 401 bad signature or timestamp, 503 while starting without keys,
   before the plugin has started, while it restarts after a crash or a failed ping, or while shutting down; 400 for a
   `ccf-effector-protocol` other than 1 (`unsupported-protocol`) or a body that can't be read or parsed

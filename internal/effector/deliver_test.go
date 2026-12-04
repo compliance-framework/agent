@@ -420,6 +420,35 @@ func TestParseEntry_WrappedAsEncodingJSONUnwraps(t *testing.T) {
 	}
 }
 
+// TestParseEntry_OnlyAnEffectObjectIsWrapped: a top-level "effect" member is wrapped only
+// when its value is an object, which a plugin could unwrap into an effect; a string, a
+// number, a boolean, an array or null isn't, so the API can add such a member later. Two
+// "effect" keys equal under case folding stay ambiguous whatever their values (Z3).
+func TestParseEntry_OnlyAnEffectObjectIsWrapped(t *testing.T) {
+	doc := func(member string) []byte {
+		return []byte(`{"id":"e1","generation":1,"transition":"activated","state":"active",` +
+			`"rule":{"id":"r1","name":"Rule","kind":"state"},"action":{"rule-action-id":"ra1","effector-action":"notify-platform","effect":"notify"},` +
+			`"target":{"identity":"slack-channel:#platform-a","scheme":"slack-channel","value":"#platform-a"},` + member + `}`)
+	}
+	for value, wrapped := range map[string]bool{
+		`"notify"`: false, `42`: false, `true`: false, `null`: false, `[]`: false,
+		`{}`: true, ` {"target":{"identity":"slack-channel:#platform-exec"}}`: true,
+	} {
+		e, err := ParseEntry(doc(`"Effect":` + value))
+		require.NoError(t, err, value)
+		assert.Equal(t, wrapped, e.wrapped, value)
+		assert.False(t, e.ambiguous, value)
+	}
+	e, err := ParseEntry(doc(`"effect":"notify","Effect":{}`))
+	require.NoError(t, err)
+	assert.True(t, e.ambiguous)
+
+	r, _ := newTestRuntime(t, &fakePlugin{}, &recordingReporter{})
+	e, err = ParseEntry(doc(`"effect":"notify"`))
+	require.NoError(t, err)
+	assert.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(e))
+}
+
 // TestRuntime_RefusedDeliveriesKeepTheHeldDigest: a delivery refused for its target (403) or
 // its action (410) is still held, without being queued, as the API keeps holding it: the
 // heartbeat's held digest stays equal to the API's, so it asks for no resync, and the plugin

@@ -38,9 +38,10 @@ type Entry struct {
 	// this process (Store.MergeProduced), whether or not the API has accepted the report
 	// yet: what the plugin has acted on, as AppliedGeneration is what the API accepted.
 	produced int64
-	// wrapped is set when Doc has a top-level "effect" member, in any letter case. Plugins
-	// written to unwrap a whole delivery body would read the target from it, not the one the
-	// agent checked, so checkTarget refuses such a document.
+	// wrapped is set when Doc has a top-level "effect" member whose value is an object, in
+	// any letter case. Plugins written to unwrap a whole delivery body would read the target
+	// from it, not the one the agent checked, so checkTarget refuses such a document. Any
+	// other value (a string, a number, null) can't be unwrapped into an effect, so it isn't.
 	wrapped bool
 	// ambiguous is set when an object anywhere in Doc has two keys equal under Unicode case
 	// folding (an exact duplicate, or "target" and "Target"). The agent reads such a
@@ -123,10 +124,11 @@ func ParseEntry(doc json.RawMessage) (*Entry, error) {
 		return nil, fmt.Errorf("decode effect: %w", err)
 	}
 	wrapped := false
-	for k := range top {
+	for k, v := range top {
 		// encoding/json, which plugins unwrap with, matches a field name to a key under
-		// Unicode case folding ("Effect" fills an `json:"effect"` field): so does this.
-		if strings.EqualFold(k, "effect") {
+		// Unicode case folding ("Effect" fills an `json:"effect"` field): so does this. Two
+		// such keys make the document ambiguous (hasAmbiguousKeys) whatever their values.
+		if strings.EqualFold(k, "effect") && bytes.HasPrefix(v, []byte("{")) {
 			wrapped = true
 			break
 		}
