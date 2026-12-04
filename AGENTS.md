@@ -89,9 +89,20 @@ over go-plugin gRPC. Plugins already in the field can't be updated with this rep
 change here must keep working with them.
 
 **These break plugins:**
-- `HandshakeConfig` (protocol version, magic cookie);
-- the `"runner"` dispense name;
+- `HandshakeConfig` (protocol version, magic cookie). Effector plugins use the same one
+  (`effector.HandshakeConfig` is `runner.HandshakeConfig`);
+- the `"runner"` and `"effector"` dispense names (`effector.PluginName`);
 - the method sets of `Runner`, `RunnerV2` and `ApiHelper`;
+- the effector method sets: the `Effector` interface (`Describe`, `Configure`,
+  `ValidateAction`, `Apply`, `Clear`, `Reconcile`), the optional `ExternalHandler`
+  (`HandleExternal`) and `TargetLister` (`ListTargets`), and `Helper` (`ListEffects`,
+  `ReportStatus`, `Observe`, `GetContext`);
+- the RPCs of the `Effector` and `EffectorHelper` services in `effector/proto/effector.proto`;
+- the manifest a plugin returns from `Describe`: the fields of `Manifest`, `Capability`,
+  `TargetScheme` and `ObservationType`. The agent checks actions against them and registers
+  them with the API;
+- the result statuses (`effector.StatusInProgress`, `StatusWaiting`, `StatusApplied`,
+  `StatusFailed`, `StatusDismissed`) and `effector.MaxMessageBytes`, which both sides set;
 - the `GenerateResults(ctx, policyPath, data)` signature;
 - renumbering, retyping or removing proto fields.
 
@@ -108,6 +119,12 @@ change here must keep working with them.
   implementation, returning `codes.Unimplemented` when it's missing. The agent side treats
   `Unimplemented` as "not supported". `GRPCServer.Init` in `runner/grpc.go` is the model
   (v1 plugins don't implement `RunnerV2`).
+- Effector plugins follow the same rules: a new optional behaviour is a new optional
+  interface (as `ExternalHandler` and `TargetLister` are), and the agent treats
+  `Unimplemented` as "not supported".
+- Both effector plugin repos (`effector-slack-notify`, `effector-github-settings`) must keep
+  working both ways after a change to `effector/`: a new agent with an old plugin, and an old
+  agent with a new plugin.
 - When adding an agent-owned prop, add it to the list under "Domain rules" below too.
 
 ## Change together
