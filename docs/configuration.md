@@ -304,7 +304,7 @@ effector:                         # required when an effector plugin is enabled;
   stale_after: 15m                # the agent's own API calls failing for this long: the agent is stale
   defaults:
     on_stale: keep                # only keep (TODO: add more on_stale behaviours in the future)
-    reconcile_interval: 10m
+    reconcile_interval: 10m       # at least 1m
     targets_refresh: 15m
 
 plugins:
@@ -313,7 +313,7 @@ plugins:
     source: ghcr.io/compliance-framework/effector-slack-notify:1.0.0   # or a local path to the binary
     apply_timeout: 60s            # Apply and Clear (default 60s)
     reconcile_timeout: 10m        # Reconcile (default 10m)
-    reconcile_interval: 5m        # overrides effector.defaults
+    reconcile_interval: 5m        # overrides effector.defaults; at least 1m
     max_concurrency: 4            # calls in parallel across effects (default 4)
     config:                       # plugin config: credentials and connection
       bot_token: ${env:SLACK_BOT_TOKEN}
@@ -342,6 +342,9 @@ Rules, checked at startup (and on every overlay):
 - An enabled effector plugin needs `daemon: true`, the `effector` block and `api.auth` (it registers its actions and
   fetches effects as the agent). A disabled one needs none of them.
 - Target patterns follow the grammar in `pkg/effector/targets` of the API module; durations are Go durations.
+- `reconcile_interval` (in `effector.defaults` or on a plugin) is at least `1m`: every Reconcile sends the plugin every
+  effect it holds. A shorter one is refused in the file at startup and by `validate`, and an overlay setting one is
+  rejected (`invalid-config`), though the API classifies the key as a safe, data-only change.
 - At startup the agent starts each effector plugin, calls `Describe`, `Configure` and, for each action, checks that the
   plugin declares the action's `effect`, the schemes of its target patterns and its `rule_kinds`, and that what the
   registration sends passes the API's checks (at least one known rule kind, an on-clear of `revert`, `resolve` or

@@ -43,6 +43,21 @@ func TestBuildConfig_DefaultsAndOverrides(t *testing.T) {
 		_, err := BuildConfig(block, plugins, "v", nil)
 		assert.ErrorContains(t, err, "plugins.slack.apply_timeout")
 	})
+	t.Run("reconcile_interval under the minimum", func(t *testing.T) {
+		block, plugins := testPluginConfig()
+		plugins["slack"].ReconcileInterval = "59s"
+		_, err := BuildConfig(block, plugins, "v", nil)
+		assert.ErrorContains(t, err, "plugins.slack.reconcile_interval: 59s is under the minimum of 1m0s")
+		block, plugins = testPluginConfig()
+		block.Defaults.ReconcileInterval = "1ns"
+		_, err = BuildConfig(block, plugins, "v", nil)
+		assert.ErrorContains(t, err, "effector.defaults.reconcile_interval: 1ns is under the minimum")
+		block, plugins = testPluginConfig()
+		plugins["slack"].ReconcileInterval = "1m"
+		cfg, err := BuildConfig(block, plugins, "v", nil)
+		require.NoError(t, err)
+		assert.Equal(t, MinReconcileInterval, cfg.Plugins["slack"].ReconcileInterval)
+	})
 	t.Run("no effector block", func(t *testing.T) {
 		_, plugins := testPluginConfig()
 		_, err := BuildConfig(nil, plugins, "v", nil)

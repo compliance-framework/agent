@@ -10,7 +10,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
+	effectorrt "github.com/compliance-framework/agent/internal/effector"
 	"github.com/compliance-framework/api/pkg/agentconfig"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -269,8 +271,32 @@ func validateDeclared(c agentconfig.Config) error {
 		errs = append(errs, agentconfig.FieldError{Path: "/api/auth", Code: agentconfig.FieldCodeRequired,
 			Message: "an enabled effector plugin needs api auth (client_id and client_secret): effectors register and fetch effects as the agent"})
 	}
+	errs = append(errs, reconcileIntervalErrors(c)...)
 	if len(errs) == 0 {
 		return nil
+	}
+	return errs
+}
+
+// reconcileIntervalErrors refuses a reconcile_interval under effectorrt.MinReconcileInterval,
+// in the effector defaults or on an effector plugin: the file at load and validate, and an
+// overlay (agentconfig classifies the key as data-only, so apply_safe would apply it). A
+// value that doesn't parse has agentconfig's own error.
+func reconcileIntervalErrors(c agentconfig.Config) []agentconfig.FieldError {
+	var errs []agentconfig.FieldError
+	check := func(ptr, value string) {
+		d, err := time.ParseDuration(strings.TrimSpace(value))
+		if err == nil && d > 0 && d < effectorrt.MinReconcileInterval {
+			errs = append(errs, agentconfig.FieldError{Path: ptr, Code: agentconfig.FieldCodeInvalidValue, Message: effectorrt.ReconcileIntervalError(d).Error()})
+		}
+	}
+	if c.Effector != nil {
+		check("/effector/defaults/reconcile_interval", c.Effector.Defaults.ReconcileInterval)
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Plugins)) {
+		if p := c.Plugins[name]; p != nil && p.IsEffector() {
+			check(agentconfig.Pointer("plugins", name, "reconcile_interval"), p.ReconcileInterval)
+		}
 	}
 	return errs
 }

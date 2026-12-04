@@ -38,6 +38,10 @@ type Config struct {
 	Plugins map[string]*PluginSpec
 }
 
+// MinReconcileInterval is the shortest reconcile_interval the agent accepts: every Reconcile
+// sends the plugin every effect it holds, and an API overlay can set the interval.
+const MinReconcileInterval = time.Minute
+
 // PluginSpec is one enabled effector plugin.
 type PluginSpec struct {
 	Name   string
@@ -123,7 +127,7 @@ func BuildConfig(block *agentconfig.Effector, plugins map[string]*agentconfig.Pl
 	if cfg.StaleAfter, err = duration(block.StaleAfter, agentconfig.DefaultStaleAfter); err != nil {
 		return nil, fmt.Errorf("effector.stale_after: %w", err)
 	}
-	defaultInterval, err := duration(block.Defaults.ReconcileInterval, agentconfig.DefaultReconcileInterval)
+	defaultInterval, err := reconcileInterval(block.Defaults.ReconcileInterval, agentconfig.DefaultReconcileInterval)
 	if err != nil {
 		return nil, fmt.Errorf("effector.defaults.reconcile_interval: %w", err)
 	}
@@ -148,7 +152,7 @@ func BuildConfig(block *agentconfig.Effector, plugins map[string]*agentconfig.Pl
 		if spec.ReconcileTimeout, err = duration(p.ReconcileTimeout, agentconfig.DefaultReconcileTimeout); err != nil {
 			return nil, fmt.Errorf("plugins.%s.reconcile_timeout: %w", name, err)
 		}
-		if spec.ReconcileInterval, err = duration(p.ReconcileInterval, defaultInterval); err != nil {
+		if spec.ReconcileInterval, err = reconcileInterval(p.ReconcileInterval, defaultInterval); err != nil {
 			return nil, fmt.Errorf("plugins.%s.reconcile_interval: %w", name, err)
 		}
 		if binary != nil {
@@ -195,6 +199,20 @@ func duration(s string, def time.Duration) (time.Duration, error) {
 		return 0, fmt.Errorf("must be greater than zero")
 	}
 	return d, nil
+}
+
+// reconcileInterval is duration, refusing a value under MinReconcileInterval.
+func reconcileInterval(s string, def time.Duration) (time.Duration, error) {
+	d, err := duration(s, def)
+	if err == nil && d < MinReconcileInterval {
+		err = ReconcileIntervalError(d)
+	}
+	return d, err
+}
+
+// ReconcileIntervalError is the error for a reconcile_interval under MinReconcileInterval.
+func ReconcileIntervalError(d time.Duration) error {
+	return fmt.Errorf("%s is under the minimum of %s: every Reconcile sends the plugin every effect it holds", d, MinReconcileInterval)
 }
 
 func firstNonEmpty(values ...string) string {

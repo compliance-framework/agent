@@ -104,6 +104,16 @@ func TestLoadBase_EffectorValidation(t *testing.T) {
 			want: "/plugins/collector/actions",
 		},
 		{
+			name: "reconcile_interval under the minimum",
+			yaml: strings.Replace(effectorConfig, "    apply_timeout: 20s\n", "    apply_timeout: 20s\n    reconcile_interval: 30s\n", 1),
+			want: "/plugins/slack/reconcile_interval: 30s is under the minimum of 1m0s",
+		},
+		{
+			name: "default reconcile_interval under the minimum",
+			yaml: strings.Replace(effectorConfig, "  public_url: https://agent.example.test\n", "  public_url: https://agent.example.test\n  defaults:\n    reconcile_interval: 1ns\n", 1),
+			want: "/effector/defaults/reconcile_interval: 1ns is under the minimum",
+		},
+		{
 			name: "bad target pattern",
 			yaml: strings.Replace(effectorConfig, `"slack-channel:#platform-*"`, `"Slack:#x"`, 1),
 			want: "/plugins/slack/actions/notify-platform/targets/include/0",
@@ -157,5 +167,30 @@ func TestSetupCron_SkipsEffectorPlugins(t *testing.T) {
 		if name == "slack" {
 			t.Fatal("effector plugin pending in agent evidence run state")
 		}
+	}
+}
+
+// TestOverlay_ReconcileIntervalUnderTheMinimumIsRefused: agentconfig classifies
+// reconcile_interval as data-only, so apply_safe would apply an API overlay setting it: one
+// under the agent's minimum is rejected (invalid-config), and the file keeps running. One at
+// the minimum is applied.
+func TestOverlay_ReconcileIntervalUnderTheMinimumIsRefused(t *testing.T) {
+	yaml := strings.NewReplacer("daemon: true\n", "daemon: true\nremote_config:\n  mode: apply_safe\n",
+		"${env:CCF_TEST_SLACK_TOKEN}", "t").Replace(effectorConfig)
+	h := newRemoteHarness(t, yaml)
+	h.remote.publish(1, `{"plugins":{"slack":{"reconcile_interval":"1s"}}}`)
+	active := mustStartup(t, h.rc)
+	r := h.remote.lastReport(t)
+	if r.Status != agentconfig.StatusRejected || r.Reason != agentconfig.ReasonInvalidConfig ||
+		r.Error == nil || !strings.Contains(*r.Error, "/plugins/slack/reconcile_interval: 1s is under the minimum") {
+		t.Fatalf("report = %s/%s %v, want rejected/invalid-config for reconcile_interval", r.Status, r.Reason, derefString(r.Error))
+	}
+	if got := active.declared.Plugins["slack"].ReconcileInterval; got != "" {
+		t.Fatalf("running reconcile_interval = %q, want the file's (unset)", got)
+	}
+
+	h.remote.publish(2, `{"plugins":{"slack":{"reconcile_interval":"1m"}}}`)
+	if got := h.poll(t).declared.Plugins["slack"].ReconcileInterval; got != "1m" {
+		t.Fatalf("running reconcile_interval = %q, want the overlay's 1m (report %+v)", got, h.remote.lastReport(t))
 	}
 }
