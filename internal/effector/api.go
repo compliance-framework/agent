@@ -284,7 +284,7 @@ func (r *Runtime) Fetch(ctx context.Context) ([]*Entry, []*Entry, error) {
 		return nil, nil, errors.New("no API client")
 	}
 	mark := r.store.Mark()
-	cctx, cancel := context.WithTimeout(ctx, fetchTimeout)
+	cctx, cancel := context.WithTimeout(ctx, cmp.Or(r.opts.FetchTimeoutOverride, fetchTimeout))
 	defer cancel()
 	entries, err := listEntries(cctx, client)
 	if err != nil {

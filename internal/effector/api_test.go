@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -377,6 +378,57 @@ func TestSDKAPI_EachPageGetsItsOwnDeadline(t *testing.T) {
 	_, err = api.ListAllEffectsRaw(ctx, "", "stall")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 5*time.Second, "the stalled page's deadline ended the list")
+}
+
+// TestRuntime_FetchDeadlines: with the per-page deadline and the whole fetch's at their
+// production values scaled down 600 times, a fetch that takes longer than the single
+// 5-minute deadline did (500ms here), each page well under its own deadline, completes;
+// one that pages on past the whole fetch's deadline fails with it.
+func TestRuntime_FetchDeadlines(t *testing.T) {
+	const scale = 600
+	serve := func(pages int, delay time.Duration) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			idx, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
+			select {
+			case <-time.After(delay):
+			case <-r.Context().Done():
+				return
+			}
+			meta := map[string]any{}
+			if pages == 0 || idx+1 < pages { // 0: pages on and on
+				meta["next-cursor"] = strconv.Itoa(idx + 1)
+			}
+			doc := effectDoc(fmt.Sprintf("00000000-0000-0000-0000-%012d", idx), 1, "activated", "active", "slack-channel:#platform-a").Doc
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []json.RawMessage{doc}, "meta": meta})
+		}))
+	}
+	runtimeOn := func(srv *httptest.Server, fetchTimeout time.Duration) *Runtime {
+		api := sdkAPI{API: nopAPI{}, pageTimeout: fetchPageTimeout / scale, request: func(ctx context.Context, method, path string, _ io.Reader) (*http.Response, error) {
+			req, err := http.NewRequestWithContext(ctx, method, srv.URL+path, nil)
+			if err != nil {
+				return nil, err
+			}
+			return srv.Client().Do(req)
+		}}
+		return New(Options{API: func() API { return api }, InstanceID: uuid.New(), FetchTimeoutOverride: fetchTimeout, SkipListenerForTests: true})
+	}
+
+	srv := serve(8, 80*time.Millisecond) // 640ms in all, each page under its 200ms deadline
+	defer srv.Close()
+	start := time.Now()
+	entries, _, err := runtimeOn(srv, fetchTimeout/scale).Fetch(t.Context())
+	require.NoError(t, err)
+	assert.Len(t, entries, 8)
+	assert.Greater(t, time.Since(start), 5*time.Minute/scale, "the fetch outlasted the old single deadline")
+
+	endless := serve(0, 10*time.Millisecond)
+	defer endless.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a test bound, not the one checked
+	defer cancel()
+	start = time.Now()
+	_, _, err = runtimeOn(endless, 300*time.Millisecond).Fetch(ctx)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 3*time.Second, "the whole fetch's deadline ended it")
 }
 
 // nopAPI answers every call at once with nothing.

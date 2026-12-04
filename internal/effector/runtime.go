@@ -63,6 +63,9 @@ type Options struct {
 	MaxMessageBytesOverride int
 	// ResyncIntervalOverride replaces the least time between two resyncs' starts.
 	ResyncIntervalOverride time.Duration
+	// FetchTimeoutOverride replaces the deadline over a whole fetch of the effects list
+	// (fetchTimeout; each page has its own, sdkAPI's).
+	FetchTimeoutOverride time.Duration
 }
 
 // pluginRT is the runtime state of one plugin: its spec, call queue and reconcile gate.
