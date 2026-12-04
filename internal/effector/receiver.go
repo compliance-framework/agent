@@ -168,19 +168,20 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// Start listens on cfg.Listen (TLS when a certificate is configured) and serves.
+// Start listens on cfg.Listen (TLS when a certificate is configured, reloaded when its
+// files change) and serves.
 func (rc *Receiver) Start(cfg *Config) error {
 	ln, err := net.Listen("tcp", cfg.Listen)
 	if err != nil {
 		return err
 	}
 	if cfg.TLSCert != "" {
-		cert, err := tls.LoadX509KeyPair(cfg.TLSCert, cfg.TLSKey)
+		certs, err := newCertReloader(cfg.TLSCert, cfg.TLSKey, rc.logger())
 		if err != nil {
 			_ = ln.Close()
 			return err
 		}
-		ln = tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12})
+		ln = tls.NewListener(ln, &tls.Config{GetCertificate: certs.GetCertificate, MinVersion: tls.VersionTLS12})
 	}
 	rc.addr = ln.Addr()
 	// Bounded reads: the listener is reachable by anyone who can reach the agent, and

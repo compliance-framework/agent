@@ -390,7 +390,9 @@ What the agent does with them:
   removing a lock is unsafe (it needs `apply_all`). On an applied change, a plugin whose
   source or config changed is drained and restarted, one whose actions changed only re-validates them, and the agent
   registers again; plugins that didn't change aren't touched, and the listener keeps running. Changes to
-  `effector.listen` or `effector.tls` in the file take effect after a restart.
+  `effector.listen` or `effector.tls` in the file take effect after a restart. A certificate renewed in place (new
+  contents at the same `tls.cert` and `tls.key` paths) is served from the next connection without one; while the
+  new pair doesn't load, the previous one is kept.
 
 Not in phase 1: provider webhooks (`/ext/{plugin}/…`, `HandleExternal`), published targets (`ListTargets`,
 `publish_targets`), observations and context (`EffectorHelper.Observe` and `GetContext` answer `Unimplemented`), and
