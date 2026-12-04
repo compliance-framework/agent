@@ -33,6 +33,8 @@ type fakePlugin struct {
 	reconcile    func(req *proto.ReconcileRequest) *proto.ReconcileResponse
 	// manifest edits the manifest Describe returns.
 	manifest func(m *proto.Manifest)
+	// configureErr and validateErr are what Configure and ValidateAction return as errors.
+	configureErr, validateErr error
 }
 
 func (p *fakePlugin) Params() []map[string]any {
@@ -79,11 +81,17 @@ func (p *fakePlugin) Configure(_ context.Context, _ *proto.ConfigureRequest, hel
 	p.mu.Lock()
 	p.helper = helper
 	p.mu.Unlock()
+	if p.configureErr != nil {
+		return nil, p.configureErr
+	}
 	return &proto.ConfigureResponse{}, nil
 }
 
 func (p *fakePlugin) ValidateAction(_ context.Context, req *proto.ValidateActionRequest) (*proto.ValidateActionResponse, error) {
 	p.record("ValidateAction:" + req.GetAction())
+	if p.validateErr != nil {
+		return nil, p.validateErr
+	}
 	return &proto.ValidateActionResponse{Errors: p.validate}, nil
 }
 

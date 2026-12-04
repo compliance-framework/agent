@@ -1,7 +1,8 @@
 // Command fakeplugin is an effector plugin for the runtime's tests. Plugin config:
 //   - crash_marker: a file path. The first Apply exits the process unless the file exists
 //     (it creates it first), so the agent has to restart and replay.
-//   - apply_delay: a Go duration. Apply waits this long before it answers.
+//   - apply_delay: a Go duration. Apply waits this long before it answers. One that doesn't
+//     parse is refused (Configure answers InvalidArgument, as the contract asks).
 //   - apply_marker: a file path. Apply creates <apply_marker>.started when it begins and
 //     <apply_marker> right before it answers, so a test can see a call in flight and done.
 //
@@ -17,6 +18,8 @@ import (
 
 	"github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type plugin struct {
@@ -43,7 +46,7 @@ func (p *plugin) Configure(_ context.Context, req *proto.ConfigureRequest, helpe
 	if d := fields["apply_delay"].GetStringValue(); d != "" {
 		delay, err := time.ParseDuration(d)
 		if err != nil {
-			return nil, err
+			return nil, status.Errorf(codes.InvalidArgument, "apply_delay: %v", err)
 		}
 		p.applyDelay = delay
 	}

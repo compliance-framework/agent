@@ -347,7 +347,11 @@ Rules, checked at startup (and on every overlay):
   registration sends passes the API's checks (at least one known rule kind, an on-clear of `revert`, `resolve` or
   `none`, valid scheme names and value patterns), then calls `ValidateAction`. Any failure at startup stops the agent
   (exit 1). On a reload or an overlay the new configuration
-  fails to start: the agent falls back to the previous one and reports the failure.
+  fails to start: the agent falls back to the previous one and reports the failure. A configuration the plugin refused
+  (one of these checks failed, or `Configure` or `ValidateAction` answered `InvalidArgument`) is reported
+  `invalid-config` with the plugin's error: an overlay is `rejected` and not tried again until it or the file changes,
+  a file edit is `failed` and retried with a backoff. Any other failure to start (the plugin didn't launch or answered
+  another error) is `failed`/`internal` and retried with a backoff.
 - Action params (the API's `docs/effectors/action-parameters.md`): every capability's `params_schema` must stay inside
   the supported JSON Schema subset, or the plugin is refused. `params.defaults` must validate against the action's
   schema and each `params.locked` path must exist in it; without a schema, only `locked: ["*"]` is allowed. The agent

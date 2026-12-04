@@ -8,6 +8,7 @@ import (
 	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -285,4 +286,62 @@ func TestSupervisor_Gone(t *testing.T) {
 	s.Stop("slack")
 	assert.True(t, s.Gone("slack", client, unavailable), "a stopped plugin")
 	assert.True(t, s.Gone("slack", client, closing), "any error from a stopped plugin")
+}
+
+// TestRuntime_ApplyMarksPluginRefusals: Runtime.Apply's error is a RefusedError (IsRefused)
+// when the plugin refuses the configuration, at startup and on a change: Configure's
+// InvalidArgument, ValidateAction's errors or its InvalidArgument, and the agent's own
+// manifest checks. A launch failure, an unavailable plugin and Configure's other errors
+// are not: retrying them may work.
+func TestRuntime_ApplyMarksPluginRefusals(t *testing.T) {
+	unavailable := status.Error(codes.Unavailable, "connection refused")
+	cases := []struct {
+		name    string
+		plugin  func() *fakePlugin
+		failRun int // launches that fail
+		refused bool
+	}{
+		{name: "configure invalid argument", plugin: func() *fakePlugin {
+			return &fakePlugin{configureErr: status.Error(codes.InvalidArgument, "token: required")}
+		}, refused: true},
+		{name: "validate action errors", plugin: func() *fakePlugin { return &fakePlugin{validate: []string{"template: unknown"}} }, refused: true},
+		{name: "validate action invalid argument", plugin: func() *fakePlugin {
+			return &fakePlugin{validateErr: status.Error(codes.InvalidArgument, "bad")}
+		}, refused: true},
+		{name: "manifest check", plugin: func() *fakePlugin {
+			return &fakePlugin{manifest: func(m *proto.Manifest) { m.Capabilities[0].RuleKinds = nil }}
+		}, refused: true},
+		{name: "configure unavailable", plugin: func() *fakePlugin { return &fakePlugin{configureErr: unavailable} }},
+		{name: "configure other error", plugin: func() *fakePlugin {
+			return &fakePlugin{configureErr: status.Error(codes.Unknown, "slack is down")}
+		}},
+		{name: "validate action unavailable", plugin: func() *fakePlugin { return &fakePlugin{validateErr: unavailable} }},
+		{name: "launch failure", plugin: func() *fakePlugin { return &fakePlugin{} }, failRun: 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := &fakeLauncher{plugin: tc.plugin()}
+			l.FailNext(tc.failRun)
+			r := New(Options{Launcher: l, SkipListenerForTests: true, DisableReconcileTimers: true})
+			t.Cleanup(func() { r.Shutdown(context.Background()) })
+			err := r.Apply(t.Context(), testConfig(t))
+			require.Error(t, err)
+			assert.Equal(t, tc.refused, IsRefused(err), "startup: %v", err)
+
+			// The same on a configuration change (a restart), from a healthy plugin.
+			l2 := &fakeLauncher{plugin: &fakePlugin{}}
+			r2 := New(Options{Launcher: l2, SkipListenerForTests: true, DisableReconcileTimers: true})
+			t.Cleanup(func() { r2.Shutdown(context.Background()) })
+			require.NoError(t, r2.Apply(t.Context(), testConfig(t)))
+			l2.mu.Lock()
+			l2.plugin = tc.plugin()
+			l2.failNext = tc.failRun
+			l2.mu.Unlock()
+			cfg := testConfig(t)
+			cfg.Plugins["slack"].Config = map[string]string{"token": "t2"}
+			err = r2.Apply(t.Context(), cfg)
+			require.Error(t, err)
+			assert.Equal(t, tc.refused, IsRefused(err), "config change: %v", err)
+		})
+	}
 }

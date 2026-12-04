@@ -158,6 +158,32 @@ func (s *Supervisor) launch(ctx context.Context, sp *supervised) error {
 	return nil
 }
 
+// RefusedError is a configuration the plugin refused (Configure's InvalidArgument,
+// ValidateAction's errors), or one the agent refuses for it (the manifest, params and
+// registration checks): starting it again unchanged fails the same way. A launch failure
+// or an unavailable plugin is not one.
+type RefusedError struct{ Err error }
+
+func (e *RefusedError) Error() string { return e.Err.Error() }
+func (e *RefusedError) Unwrap() error { return e.Err }
+
+// refused marks err as a RefusedError.
+func refused(err error) error { return &RefusedError{Err: err} }
+
+// refusedIf marks err as a RefusedError when it is the plugin's InvalidArgument answer.
+func refusedIf(err error) error {
+	if status.Code(err) == codes.InvalidArgument {
+		return refused(err)
+	}
+	return err
+}
+
+// IsRefused reports whether err, or any error joined or wrapped in it, is a RefusedError.
+func IsRefused(err error) bool {
+	var r *RefusedError
+	return errors.As(err, &r)
+}
+
 // initPlugin runs Describe, Configure and ValidateAction for every action.
 func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.HelperServer) (*proto.Manifest, error) {
 	cctx, cancel := context.WithTimeout(ctx, DefaultConfigureTimeout)
@@ -167,11 +193,11 @@ func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.
 		return nil, fmt.Errorf("describe: %w", err)
 	}
 	if err := checkManifestSchemas(manifest); err != nil {
-		return nil, fmt.Errorf("describe: %w", err)
+		return nil, refused(fmt.Errorf("describe: %w", err))
 	}
 	cfg, err := toStruct(stringMapToAny(spec.Config))
 	if err != nil {
-		return nil, fmt.Errorf("plugin config: %w", err)
+		return nil, refused(fmt.Errorf("plugin config: %w", err))
 	}
 	if helper == nil {
 		helper = nopHelper{}
@@ -179,7 +205,7 @@ func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.
 	cctx2, cancel2 := context.WithTimeout(ctx, DefaultConfigureTimeout)
 	defer cancel2()
 	if _, err := client.Configure(cctx2, &proto.ConfigureRequest{Config: cfg}, helper); err != nil {
-		return nil, fmt.Errorf("configure: %w", err)
+		return nil, refusedIf(fmt.Errorf("configure: %w", err))
 	}
 	if err := validateActions(ctx, client, manifest, spec.Actions); err != nil {
 		return nil, err
@@ -193,10 +219,15 @@ func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.
 // plugin's ValidateAction.
 func validateActions(ctx context.Context, client Plugin, manifest *proto.Manifest, actions map[string]*ActionSpec) error {
 	var errs []error
+	refuse := func(err ...error) {
+		for _, e := range err {
+			errs = append(errs, refused(e))
+		}
+	}
 	for _, a := range sortedActions(actions) {
 		capability := CapabilityFor(manifest, a.Effect)
 		if capability == nil {
-			errs = append(errs, fmt.Errorf("action %s: the plugin does not declare effect %q", a.Name, a.Effect))
+			refuse(fmt.Errorf("action %s: the plugin does not declare effect %q", a.Name, a.Effect))
 			continue
 		}
 		schemes := map[string]bool{}
@@ -206,35 +237,35 @@ func validateActions(ctx context.Context, client Plugin, manifest *proto.Manifes
 		for _, p := range append(slices.Clone(a.Include), a.Exclude...) {
 			pat, err := targets.ParsePattern(p)
 			if err != nil {
-				errs = append(errs, fmt.Errorf("action %s: %w", a.Name, err))
+				refuse(fmt.Errorf("action %s: %w", a.Name, err))
 				continue
 			}
 			if !schemes[pat.Scheme] {
-				errs = append(errs, fmt.Errorf("action %s: target pattern %q uses scheme %q, which the plugin does not declare for effect %q", a.Name, p, pat.Scheme, a.Effect))
+				refuse(fmt.Errorf("action %s: target pattern %q uses scheme %q, which the plugin does not declare for effect %q", a.Name, p, pat.Scheme, a.Effect))
 			}
 		}
 		for _, k := range a.RuleKinds {
 			if !slices.Contains(capability.GetRuleKinds(), k) {
-				errs = append(errs, fmt.Errorf("action %s: rule kind %q is not supported by effect %q", a.Name, k, a.Effect))
+				refuse(fmt.Errorf("action %s: rule kind %q is not supported by effect %q", a.Name, k, a.Effect))
 			}
 		}
-		errs = append(errs, checkActionParams(a, capability.GetParamsSchema())...)
-		errs = append(errs, checkRegistrationAction(a, capability)...)
-		errs = append(errs, checkRegistrationNUL(a, capability)...)
+		refuse(checkActionParams(a, capability.GetParamsSchema())...)
+		refuse(checkRegistrationAction(a, capability)...)
+		refuse(checkRegistrationNUL(a, capability)...)
 		cfg, err := toStruct(a.Config)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("action %s: config: %w", a.Name, err))
+			refuse(fmt.Errorf("action %s: config: %w", a.Name, err))
 			continue
 		}
 		vctx, cancel := context.WithTimeout(ctx, DefaultConfigureTimeout)
 		resp, err := client.ValidateAction(vctx, &proto.ValidateActionRequest{Action: a.Name, Effect: a.Effect, Config: cfg})
 		cancel()
 		if err != nil {
-			errs = append(errs, fmt.Errorf("action %s: validate: %w", a.Name, err))
+			errs = append(errs, refusedIf(fmt.Errorf("action %s: validate: %w", a.Name, err)))
 			continue
 		}
 		for _, msg := range resp.GetErrors() {
-			errs = append(errs, fmt.Errorf("action %s: %s", a.Name, msg))
+			refuse(fmt.Errorf("action %s: %s", a.Name, msg))
 		}
 	}
 	return errors.Join(errs...)

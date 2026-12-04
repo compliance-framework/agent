@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
@@ -18,13 +19,17 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/compliance-framework/agent/internal/agentstate"
 	effectorrt "github.com/compliance-framework/agent/internal/effector"
+	"github.com/compliance-framework/api/pkg/agentconfig"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
+	"github.com/hashicorp/go-hclog"
 )
 
 // buildFakeEffector builds the effector runtime's test plugin binary.
@@ -450,5 +455,179 @@ func TestRun_StartsTheEffectorRuntime(t *testing.T) {
 	}
 	if !ar.effectorRuntime().Ready() {
 		t.Fatal("a reload stopped the effector runtime")
+	}
+}
+
+// TestReconciler_PluginRefusedOverlayIsRejected: a safe overlay the effector plugin refuses
+// (Configure answers InvalidArgument) fails to run and falls back. It is reported
+// rejected/invalid-config with the plugin's error, and remembered: the poll after the
+// failed backoff doesn't run it again (each run cancels the running configuration).
+func TestReconciler_PluginRefusedOverlayIsRejected(t *testing.T) {
+	bin := buildFakeEffector(t)
+	api := newEffectorAPI(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	yaml := strings.NewReplacer("API_URL", api.URL, "PLUGIN", bin).Replace(`
+daemon: true
+api:
+  url: API_URL
+  auth:
+    client_id: 123e4567-e89b-12d3-a456-426614174000
+    client_secret: s
+agent_evidence:
+  enabled: false
+remote_config:
+  mode: apply_safe
+  overridable_config_flags: ["slack:apply_delay"]
+effector:
+  listen: 127.0.0.1:0
+  public_url: https://agent.example.test
+plugins:
+  slack:
+    type: effector
+    source: PLUGIN
+    config:
+      apply_delay: "0s"
+    actions:
+      notify-platform:
+        effect: notify
+        targets:
+          include: ["slack-channel:#platform-*"]
+`)
+	if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ar := NewAgentRunner(WithInstanceID(uuid.New()))
+	ar.notifySignals = func(chan<- os.Signal) {}
+	ar.exitFunc = func(int) {}
+	remote := &fakeRemote{}
+	clock := &fakeClock{now: time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)}
+	rc := newReconciler(AgentCmd(), path, agentstate.Open(filepath.Join(dir, "state"), nil), ar, hclog.NewNullLogger())
+	rc.newRemote = func(agentconfig.Config) remoteAPI { return remote }
+	rc.now = clock.Now
+	remote.publish(0, `{}`)
+	active, err := rc.startup(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bogusRuns atomic.Int32
+	go func() {
+		_ = rc.run(active, func(ctx context.Context, cfg *agentConfig) error {
+			if cfg.Plugins["slack"].Config["apply_delay"] == "bogus" {
+				bogusRuns.Add(1)
+			}
+			ar.UpdateConfig(cfg)
+			return ar.Run(ctx)
+		})
+	}()
+	t.Cleanup(ar.shutdownEffectors)
+	waitEffectorsReady(t, ar)
+
+	remote.publish(1, `{"plugins":{"slack":{"config":{"apply_delay":"bogus"}}}}`)
+	rc.reconcile(t.Context(), triggerPoll)
+	select {
+	case c := <-rc.runFailed:
+		rc.onRunFailed(t.Context(), c)
+	case <-time.After(20 * time.Second):
+		t.Fatal("the refused overlay didn't fail to run")
+	}
+	r := remote.lastReport(t)
+	msg := ""
+	if r.Error != nil {
+		msg = *r.Error
+	}
+	if r.Status != agentconfig.StatusRejected || r.Reason != agentconfig.ReasonInvalidConfig || !strings.Contains(msg, "apply_delay: time: invalid duration") {
+		t.Fatalf("report = %s/%s %q, want rejected/invalid-config with the plugin's error", r.Status, r.Reason, msg)
+	}
+	waitEffectorsReady(t, ar) // the fallback runs
+
+	clock.Advance(11 * time.Minute) // past any failed backoff
+	rc.reconcile(t.Context(), triggerPoll)
+	select {
+	case <-rc.runFailed:
+		t.Fatal("the rejected overlay ran again")
+	case <-time.After(time.Second):
+	}
+	if n := bogusRuns.Load(); n != 1 {
+		t.Fatalf("the refused overlay ran %d times, want 1", n)
+	}
+	if r := remote.lastReport(t); r.Status != agentconfig.StatusRejected {
+		t.Fatalf("after the next poll: report %s/%s, want the rejection kept", r.Status, r.Reason)
+	}
+}
+
+// TestReconciler_FileOnlyPluginRefusalIsInvalidConfig: a file edit an effector plugin refuses
+// (effectorrt.RefusedError) is reported failed/invalid-config with the plugin's cause and backed
+// off; any other run failure stays failed/internal.
+func TestReconciler_FileOnlyPluginRefusalIsInvalidConfig(t *testing.T) {
+	cases := []struct {
+		name       string
+		runErr     error
+		wantReason string
+		wantMsg    string
+	}{
+		{
+			name:       "plugin refused",
+			runErr:     fmt.Errorf("plugin ssh: %w", &effectorrt.RefusedError{Err: errors.New("configure: token: required")}),
+			wantReason: agentconfig.ReasonInvalidConfig,
+			wantMsg:    "config file: plugin ssh: configure: token: required",
+		},
+		{
+			name:       "other failure",
+			runErr:     errors.New("failed to start"),
+			wantReason: agentconfig.ReasonInternal,
+			wantMsg:    "the configuration failed to start",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newRemoteHarness(t, remoteConfig("apply_safe", ""))
+			active, err := h.rc.startup(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			stop := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				done <- h.rc.run(active, func(ctx context.Context, cfg *agentConfig) error {
+					if cfg.Plugins["ssh"].Config["host"] == "refused" {
+						return tc.runErr
+					}
+					select {
+					case <-ctx.Done():
+						return nil
+					case <-stop:
+						return errStopRun
+					}
+				})
+			}()
+			t.Cleanup(func() {
+				close(stop)
+				if err := <-done; err != nil && !errors.Is(err, errStopRun) {
+					t.Errorf("run: %v", err)
+				}
+			})
+			h.writeConfig(t, strings.Replace(remoteConfig("apply_safe", ""), "host: localhost", "host: refused", 1))
+			h.rc.reconcile(t.Context(), triggerFile)
+			select {
+			case c := <-h.rc.runFailed:
+				h.rc.onRunFailed(t.Context(), c)
+			case <-time.After(5 * time.Second):
+				t.Fatal("the run failure was never notified")
+			}
+			r := h.remote.lastReport(t)
+			msg := ""
+			if r.Error != nil {
+				msg = *r.Error
+			}
+			if r.Status != agentconfig.StatusFailed || r.Reason != tc.wantReason || !strings.Contains(msg, tc.wantMsg) {
+				t.Fatalf("report = %s/%s %q, want failed/%s containing %q", r.Status, r.Reason, msg, tc.wantReason, tc.wantMsg)
+			}
+			calls := h.pf.callCount()
+			h.rc.reconcile(t.Context(), triggerPoll)
+			if h.pf.callCount() != calls {
+				t.Fatal("the failed file edit must be backed off, not prepared again on the next poll")
+			}
+		})
 	}
 }
