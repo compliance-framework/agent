@@ -218,6 +218,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 		return r.update(ctx, cfg)
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
+	r.ready.Store(false) // not ready until this run's startup completes
 	r.setClosing(false)
 	r.fetched.Store(false)
 	r.released.Store(false)
@@ -410,11 +411,24 @@ func (r *Runtime) bootstrap(ctx context.Context) {
 	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.Release() })
 	r.waitIdle(ctx)
 	r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(ctx, name, true) })
-	if ctx.Err() != nil {
+	if !r.setReady(ctx) {
 		return
 	}
-	r.ready.Store(true)
 	r.logger.Info("Effector runtime ready")
+}
+
+// setReady marks the runtime ready unless ctx (the run's) is done or the runtime is
+// closing. It checks closing under bgMu, as setClosing sets it: a Shutdown or StopAccepting
+// that has begun clears ready after this, or makes this a no-op, so a startup finishing
+// during a shutdown can't leave ready set for the next run.
+func (r *Runtime) setReady(ctx context.Context) bool {
+	r.bgMu.Lock()
+	defer r.bgMu.Unlock()
+	if ctx.Err() != nil || r.closing.Load() {
+		return false
+	}
+	r.ready.Store(true)
+	return true
 }
 
 // waitIdle waits until every plugin's queue has nothing queued or in flight, then (for a

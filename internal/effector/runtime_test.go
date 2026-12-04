@@ -169,6 +169,46 @@ func TestRuntime_ShutdownSendsTheDrainedCallsReports(t *testing.T) {
 	assert.Equal(t, []string{"e1:applied"}, rep.Accepted(), "the drained call's report was sent")
 }
 
+// TestRuntime_ReadyOnlyOnceThisRunsStartupCompletes: a startup that finishes while a
+// Shutdown is under way doesn't leave the runtime ready, and Apply starts not ready: after
+// the restart, the runtime isn't ready until the new startup's fetch completes (Y7).
+func TestRuntime_ReadyOnlyOnceThisRunsStartupCompletes(t *testing.T) {
+	inReconcile, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p := &fakePlugin{}
+	p.reconcile = func(*proto.ReconcileRequest) *proto.ReconcileResponse {
+		once.Do(func() { close(inReconcile); <-release }) // startup's Reconcile is in flight
+		return &proto.ReconcileResponse{}
+	}
+	api := &listAPI{}
+	r := New(Options{Launcher: &fakeLauncher{plugin: p}, Reporter: &recordingReporter{}, API: func() API { return api },
+		SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: 10 * time.Millisecond,
+		DrainTimeoutOverride: 5 * time.Second})
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	<-inReconcile
+
+	// Shutdown waits for the Reconcile in flight; startup finishes once it returns.
+	done := make(chan struct{})
+	go func() { defer close(done); r.Shutdown(context.Background()) }()
+	waitUntil(t, "shutting down", r.closing.Load)
+	close(release)
+	<-done
+	assert.False(t, r.ready.Load(), "a startup that finished during Shutdown left the runtime ready")
+
+	// Restart with a slow API: not ready while the startup fetch is pending, even with ready
+	// left set by an earlier run (Apply resets it).
+	api.mu.Lock()
+	api.gate = make(chan struct{})
+	api.mu.Unlock()
+	r.ready.Store(true)
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "the new startup's fetch", func() bool { return api.lists.Load() == 2 })
+	assert.False(t, r.Ready(), "ready before the startup fetch")
+	close(api.gate)
+	waitUntil(t, "ready", r.Ready)
+}
+
 // TestRuntime_ValuePatternAnchored: a value_pattern written without anchors still has to
 // match the whole value, as the API matches it.
 func TestRuntime_ValuePatternAnchored(t *testing.T) {
