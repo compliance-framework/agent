@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -145,6 +146,66 @@ func TestVerifier_Vectors(t *testing.T) {
 	assert.True(t, v.Seen("dlv_1"))
 	now = now.Add(11 * time.Minute)
 	assert.False(t, v.Seen("dlv_1"), "remembered past the TTL")
+}
+
+// TestVerifier_SignatureCheckingIsBounded: an unsigned request can't make Verify hash its
+// body once per signature in the header. A header with more than MaxSignatureParts parts is
+// refused before any check, a part that isn't an Ed25519 signature's size isn't checked, and
+// the checks are at most parts x keys.
+func TestVerifier_SignatureCheckingIsBounded(t *testing.T) {
+	var checks atomic.Int32
+	orig := verifySignature
+	verifySignature = func(k ed25519.PublicKey, msg, sig []byte) bool {
+		checks.Add(1)
+		return orig(k, msg, sig)
+	}
+	t.Cleanup(func() { verifySignature = orig })
+
+	s, next := newTestSigner(t), newTestSigner(t)
+	v := &Verifier{}
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("cur"), next.key("next")}))
+	ts := time.Now().Unix()
+	body := bytes.Repeat([]byte("x"), 1<<20)
+	junk := "v1a," + base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	header := func(parts ...string) string { return strings.Join(parts, " ") }
+	tsText := strconv.FormatInt(ts, 10)
+
+	// Past the cap: refused without a check, even with a valid signature among the parts.
+	many := slices.Repeat([]string{junk}, MaxSignatureParts)
+	assert.ErrorIs(t, v.Verify("dlv_1", tsText, body, header(append(many, s.sign("dlv_1", ts, body))...)), ErrBadSignature)
+	start := time.Now()
+	assert.ErrorIs(t, v.Verify("dlv_1", tsText, body, header(slices.Repeat([]string{junk}, 2000)...)), ErrBadSignature)
+	assert.Less(t, time.Since(start), 100*time.Millisecond, "2000 parts are refused at once")
+	assert.Zero(t, checks.Load())
+
+	// A part of the wrong size isn't checked.
+	short := "v1a," + base64.StdEncoding.EncodeToString(make([]byte, 10))
+	assert.ErrorIs(t, v.Verify("dlv_1", tsText, body, short), ErrBadSignature)
+	assert.Zero(t, checks.Load())
+
+	// Up to the cap: at most parts x keys checks, and a valid signature among them passes.
+	assert.ErrorIs(t, v.Verify("dlv_1", tsText, body, header(many...)), ErrBadSignature)
+	assert.Equal(t, int32(MaxSignatureParts*2), checks.Load())
+	assert.NoError(t, v.Verify("dlv_1", tsText, body, header(append(many[:MaxSignatureParts-1], s.sign("dlv_1", ts, body))...)))
+}
+
+// TestReceiver_LargeHeadersRefused: the listener refuses request headers over
+// MaxHeaderBytes (Go's default would be 1 MiB), so a header can't carry thousands of
+// signatures.
+func TestReceiver_LargeHeadersRefused(t *testing.T) {
+	rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: &Verifier{}}
+	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+	t.Cleanup(func() { rc.Shutdown(t.Context()) })
+	junk := "v1a," + base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	req, err := http.NewRequest(http.MethodPost, "http://"+rc.Addr().String()+"/v1/webhook", strings.NewReader("{}"))
+	require.NoError(t, err)
+	req.Header.Set(HeaderWebhookID, "dlv_x")
+	req.Header.Set(HeaderWebhookTimestamp, strconv.FormatInt(time.Now().Unix(), 10))
+	req.Header.Set(HeaderWebhookSignature, strings.Repeat(junk+" ", 2000))
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusRequestHeaderFieldsTooLarge, resp.StatusCode)
 }
 
 func TestReceiver_Responses(t *testing.T) {

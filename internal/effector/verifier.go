@@ -24,7 +24,14 @@ const (
 const (
 	DefaultTimestampWindow = 5 * time.Minute
 	DefaultSeenTTL         = 10 * time.Minute
+	// MaxSignatureParts bounds the signatures one webhook-signature header may carry. The
+	// API sends one; a header with more is refused before any is checked, so an unsigned
+	// request can't make the agent hash a large body once per part.
+	MaxSignatureParts = 4
 )
+
+// verifySignature is ed25519.Verify (a variable so tests can count the checks).
+var verifySignature = ed25519.Verify
 
 // Verification errors.
 var (
@@ -128,18 +135,22 @@ func (v *Verifier) Verify(id, timestamp string, body []byte, signatureHeader str
 	if len(keys) == 0 {
 		return ErrNoKeys
 	}
-	msg := []byte(id + "." + strings.TrimSpace(timestamp) + "." + string(body))
-	for _, part := range strings.Fields(signatureHeader) {
+	parts := strings.Fields(signatureHeader)
+	if len(parts) > MaxSignatureParts {
+		return fmt.Errorf("%w: more than %d signatures", ErrBadSignature, MaxSignatureParts)
+	}
+	msg := []byte(id + "." + strings.TrimSpace(timestamp) + "." + string(body)) // built once
+	for _, part := range parts {
 		version, sig, ok := strings.Cut(part, ",")
 		if !ok || version != "v1a" {
 			continue
 		}
 		raw, err := base64.StdEncoding.DecodeString(sig)
-		if err != nil {
+		if err != nil || len(raw) != ed25519.SignatureSize {
 			continue
 		}
 		for _, k := range keys {
-			if ed25519.Verify(k, msg, raw) {
+			if verifySignature(k, msg, raw) {
 				return nil
 			}
 		}

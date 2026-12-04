@@ -168,6 +168,10 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// MaxHeaderBytes bounds a request's headers on the listener. A delivery's headers are a few
+// hundred bytes; Go's default (1 MiB) would let one request carry thousands of signatures.
+const MaxHeaderBytes = 16 << 10
+
 // Start listens on cfg.Listen (TLS when a certificate is configured, reloaded when its
 // files change) and serves.
 func (rc *Receiver) Start(cfg *Config) error {
@@ -186,7 +190,7 @@ func (rc *Receiver) Start(cfg *Config) error {
 	rc.addr = ln.Addr()
 	// Bounded reads: the listener is reachable by anyone who can reach the agent, and
 	// only a signed body is acted on.
-	rc.srv = &http.Server{Handler: rc.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute}
+	rc.srv = &http.Server{Handler: rc.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: MaxHeaderBytes}
 	rc.done = make(chan struct{})
 	go func() {
 		defer close(rc.done)
