@@ -514,15 +514,28 @@ func (r *Runtime) holdRefused(e *Entry) {
 	r.store.Offer(e)
 }
 
-// Reasons checkTarget refuses an effect's target for (403 to a delivery).
+// Reasons checkTarget refuses an effect for (403 to a delivery).
 const (
 	reasonTargetMismatch     = "target-mismatch"
 	reasonTargetNotAllowed   = "target-not-allowed"
 	reasonTargetValueInvalid = "target-value-invalid"
+	reasonEffectMismatch     = "effect-mismatch"
+	reasonRuleKindNotAllowed = "rule-kind-not-allowed"
 )
 
-// checkTarget returns why e's target is refused for action a under the current config and
-// manifest, or "" when it is allowed. Plugins act on target.scheme and target.value, so
+// refusedMessage is the failed status message for an effect checkTarget refuses.
+func refusedMessage(reason string) string {
+	if reason == reasonEffectMismatch || reason == reasonRuleKindNotAllowed {
+		return "effect refused by the agent: " + reason
+	}
+	return "target refused by the agent: " + reason
+}
+
+// checkTarget returns why e is refused for action a under the current config and manifest,
+// or "" when it is allowed. Its action.effect must be the action's effect, and its
+// rule.kind one of the action's rule kinds (its rule_kinds, or what the plugin declares for
+// the effect): the API's own classifier treats either as widening what the action does.
+// Plugins act on target.scheme and target.value, so
 // both must be empty or equal to the parsed identity; the identity must be in the action's
 // targets, and its value must match its scheme's value_pattern. Every path that hands an
 // effect to a plugin checks it, so a compromised or misconfigured API can't make the agent
@@ -546,12 +559,18 @@ func (r *Runtime) manifestOf(plugin string, rt *pluginRT) *proto.Manifest {
 	return nil
 }
 
-// checkTargetWith is checkTarget against manifest. Without a manifest the target's value
-// can't be checked and is allowed: callers that act on it (execFor) need the plugin up, and
-// Accept answers 503 instead.
+// checkTargetWith is checkTarget against manifest. Without a manifest the target's value,
+// and the rule kind of an action without rule_kinds, can't be checked and are allowed:
+// callers that act on it (execFor) need the plugin up, and Accept answers 503 instead.
 func (r *Runtime) checkTargetWith(a *ActionSpec, e *Entry, manifest *proto.Manifest) string {
 	if e.wrapped || e.ambiguous {
 		return reasonTargetMismatch
+	}
+	if e.Effect.Action.Effect != a.Effect {
+		return reasonEffectMismatch
+	}
+	if kinds := ruleKinds(a, manifest); kinds != nil && !slices.Contains(kinds, e.Effect.Rule.Kind) {
+		return reasonRuleKindNotAllowed
 	}
 	t := e.Effect.Target
 	id, err := targets.ParseIdentity(t.Identity)
@@ -568,6 +587,22 @@ func (r *Runtime) checkTargetWith(a *ActionSpec, e *Entry, manifest *proto.Manif
 		return reasonTargetValueInvalid
 	}
 	return ""
+}
+
+// ruleKinds is the action's effective rule kinds: its rule_kinds, or what the plugin
+// declares for its effect in manifest (as registration sends them; empty, not nil, when it
+// declares none). nil without either: unknown.
+func ruleKinds(a *ActionSpec, manifest *proto.Manifest) []string {
+	if len(a.RuleKinds) > 0 {
+		return a.RuleKinds
+	}
+	if manifest == nil {
+		return nil
+	}
+	if kinds := CapabilityFor(manifest, a.Effect).GetRuleKinds(); kinds != nil {
+		return kinds
+	}
+	return []string{}
 }
 
 // targetValueValid checks the target's value against the value_pattern of its scheme in

@@ -44,10 +44,10 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 			return false
 		}
 		if reason := r.checkTarget(a, e); reason != "" {
-			// The current config refuses the target (a fetched effect the API shouldn't
+			// The current config refuses the effect (a fetched effect the API shouldn't
 			// hold, or one held from before the action's targets narrowed): report failed
 			// without calling the plugin, and don't retry.
-			r.report(e, failedResult("target refused by the agent: "+reason))
+			r.report(e, failedResult(refusedMessage(reason)))
 			return false
 		}
 		client, err := r.sup.Client(plugin)

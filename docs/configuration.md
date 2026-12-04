@@ -380,18 +380,21 @@ What the agent does with them:
   effect, apply or clear what the API has no status for at the current generation, `Reconcile` each plugin, then
   `/readyz` answers 200.
 - The listener serves `POST /v1/webhook` (signed deliveries; 202 queued, 409 older generation, 410 unknown action, 403
-  target refused: outside the action's allowlist, not matching its scheme's value pattern, an effect document with
+  effect refused: an `action.effect` other than the action's `effect` (`effect-mismatch`), a `rule.kind` outside the
+  action's `rule_kinds` or, without them, the kinds the plugin declares for the effect (`rule-kind-not-allowed`), a
+  target outside the action's allowlist, not matching its scheme's value pattern, an effect document with
   a top-level `effect` member in any letter case, or one with an object holding two keys equal but for letter case
   (`target` and `Target`, or an exact duplicate), anywhere, 401 bad signature or timestamp, 503 while starting without keys,
   before the plugin has started, while it restarts after a crash or a failed ping, or while shutting down),
   `GET /healthz`, `GET /readyz` and `GET /metrics` (Prometheus, `ccf_effector_*`). During a configuration-change
   restart a delivery is answered 202 and queued: its target is checked against the plugin's previous manifest, and
   again against the new one before it is applied.
-- The agent checks an effect's `target` against the action's targets and the plugin's scheme, and nothing else in the
-  document. The `refs` and `links` of its `applied` block are untrusted: the plugin's own data, round-tripped through
-  the API. A plugin must never let them choose or widen the target, and must check that any target-like value in refs
-  (a channel, a repository) matches the effect's target before acting on it; a plugin that doesn't can be steered to
-  a target the action excludes.
+- The agent checks an effect's `target` against the action's targets and the plugin's scheme, and its `action.effect`
+  and `rule.kind` against the action, as above (a fetched effect it refuses is reported failed and held, never
+  applied), and nothing else in the document. The `refs` and `links` of its `applied` block are untrusted: the
+  plugin's own data, round-tripped through the API. A plugin must never let them choose or widen the target, and must
+  check that any target-like value in refs (a channel, a repository) matches the effect's target before acting on
+  it; a plugin that doesn't can be steered to a target the action excludes.
 - Request limits: the listener's request headers are capped at 16 KiB, and a bigger request is answered 431 before it
   is read. A `webhook-signature` header with more than 4 signatures is answered 401 without checking any; the API
   sends one. The API retries neither: on a 401 it marks the agent's effector failing until a delivery succeeds, and it

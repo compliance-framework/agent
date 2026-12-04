@@ -162,6 +162,76 @@ func TestRuntime_FetchedEffectsAreTargetChecked(t *testing.T) {
 	assert.Equal(t, 3, r.Store().Len(), "refused effects stay held, so the held digest matches the API's")
 }
 
+// TestRuntime_EffectAndRuleKindAreCheckedAgainstTheAction: an effect whose action.effect
+// isn't the action's effect, or whose rule.kind isn't one of the action's rule kinds (its
+// rule_kinds, or what the plugin declares for the effect), is refused like a target the
+// action doesn't allow: delivered (403) or fetched (reported failed, held, never applied) (Y9).
+func TestRuntime_EffectAndRuleKindAreCheckedAgainstTheAction(t *testing.T) {
+	for name, tc := range map[string]struct {
+		ruleKinds []string                // the action's rule_kinds
+		manifest  func(m *proto.Manifest) // what the plugin declares
+	}{
+		"the action's rule_kinds":  {ruleKinds: []string{"state"}},
+		"what the plugin declares": {manifest: func(m *proto.Manifest) { m.Capabilities[0].RuleKinds = []string{"state"} }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			otherEffect := func(e map[string]any) map[string]any {
+				e["action"].(map[string]any)["effect"] = "page"
+				return e
+			}
+			event := func(e map[string]any) map[string]any {
+				e["rule"].(map[string]any)["kind"] = "event"
+				return e
+			}
+			f := &fakeAPI{t: t, signer: newTestSigner(t)}
+			f.effects = []map[string]any{
+				apiEffect("f-ok", 1, 0, "activated", "active"),
+				otherEffect(apiEffect("f-effect", 1, 0, "activated", "active")),
+				event(apiEffect("f-kind", 1, 0, "activated", "active")),
+			}
+			p := &fakePlugin{manifest: tc.manifest}
+			rep := &recordingReporter{}
+			r, _ := newAPIRuntime(t, p, f, Options{Reporter: rep})
+			block, plugins := testPluginConfig()
+			act := plugins["slack"].Actions["notify-platform"]
+			act.RuleKinds = tc.ruleKinds
+			plugins["slack"].Actions["notify-platform"] = act
+			cfg, err := BuildConfig(block, plugins, "test", nil)
+			require.NoError(t, err)
+			require.NoError(t, r.Apply(t.Context(), cfg))
+			waitUntil(t, "ready", r.Ready)
+
+			deliver := func(doc map[string]any) DeliveryOutcome {
+				raw, err := json.Marshal(doc)
+				require.NoError(t, err)
+				e, err := ParseEntry(raw)
+				require.NoError(t, err)
+				return r.Accept(e)
+			}
+			assert.Equal(t, DeliveryOutcome{http.StatusForbidden, "effect-mismatch"}, deliver(otherEffect(apiEffect("d-effect", 1, 0, "activated", "active"))))
+			assert.Equal(t, DeliveryOutcome{http.StatusForbidden, "rule-kind-not-allowed"}, deliver(event(apiEffect("d-kind", 1, 0, "activated", "active"))))
+			assert.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, deliver(apiEffect("d-ok", 1, 0, "activated", "active")))
+			waitUntil(t, "d-ok applied", func() bool { return countPrefix(p.Calls(), "Apply:d-ok:1") == 1 })
+
+			assert.ElementsMatch(t, []string{
+				"f-ok:1:applied:",
+				"f-effect:1:failed:effect refused by the agent: effect-mismatch",
+				"f-kind:1:failed:effect refused by the agent: rule-kind-not-allowed",
+				"d-ok:1:applied:",
+			}, rep.Reports())
+			calls := p.Calls()
+			for _, id := range []string{"f-effect", "f-kind", "d-effect", "d-kind"} {
+				assert.Zero(t, countPrefix(calls, "Apply:"+id), "calls = %v", calls)
+			}
+			_, held := r.Store().Get("f-effect") // f-kind, an event effect, is final once reported failed
+			assert.True(t, held, "the refused fetched effect stays held, so the held digest matches the API's")
+			for _, e := range r.entriesFor(r.registry.Load(), "slack") {
+				assert.Contains(t, []string{"f-ok", "d-ok"}, e.ID(), "entriesFor gives the plugin a refused effect")
+			}
+		})
+	}
+}
+
 // TestRuntime_CallOnGoneProcessIsNotReported: a call that fails because the plugin process
 // died under it (gRPC Unavailable, process exited) is not reported: no failed status, and
 // none carrying gRPC's transport text with the plugin's local socket path. The watcher is
