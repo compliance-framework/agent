@@ -1,0 +1,2 @@
+lisa-design:
+- C1: background work starts only through Runtime.goBackground, which checks closing and calls bg.Add under bgMu; Shutdown sets closing under bgMu before bg.Wait. bgMu is deliberately separate from r.mu (Shutdown holds r.mu while waiting, so a starter taking r.mu would deadlock). Every starter (bootstrap, staleness watcher, Resync, reregister/registration worker, restart replay) must use it.
