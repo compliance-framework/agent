@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -12,6 +13,7 @@ import (
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
+	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
@@ -336,13 +338,13 @@ func ambiguousDocs() map[string]string {
 		"top-level duplicate":    `{"id":"a2",` + common + `,` + rule + `,"target":` + excluded + `,"target":` + allowed + `}`,
 		"inside target":          `{"id":"a3",` + common + `,` + rule + `,"target":{"identity":"slack-channel:#platform-exec","IDENTITY":"slack-channel:#platform-a"}}`,
 		"deeper":                 `{"id":"a4",` + common + `,"rule":{"id":"r1","name":"Rule","kind":"state","Kind":"event"},"target":` + allowed + `}`,
-		"in an array":            `{"id":"a5","generation":1,"transition":"activated","state":"active","action":{"rule-action-id":"ra1","effector-action":"notify-platform","effect":"notify"},"trigger":{"source":"evidence","subjects":[{"id":"s1","ID":"s2"}]},` + rule + `,"target":` + allowed + `}`,
+		"in an array":            `{"id":"a5","generation":1,"transition":"activated","state":"active","action":{"rule-action-id":"ra1","effector-action":"notify-platform","effect":"notify"},"trigger":{"source":"evidence","subjects":[{"id":"s1","id":"s2"}]},` + rule + `,"target":` + allowed + `}`,
 		"duplicate id":           `{"id":"a6","id":"a6",` + common + `,` + rule + `,"target":` + allowed + `}`,
 	}
 }
 
-// TestRuntime_AmbiguousKeysAreRefused: a document with an object holding two keys equal
-// under case folding, anywhere, is refused: delivered (403 target-mismatch) or fetched
+// TestRuntime_AmbiguousKeysAreRefused: a document with two keys equal under case folding in
+// an object the agent decodes into a struct, or an exact duplicate key anywhere, is refused: delivered (403 target-mismatch) or fetched
 // (reported failed, held), and the plugin is never called for it, also after the failed
 // report is merged into it (the merge re-encodes the document, dropping exact duplicates).
 func TestRuntime_AmbiguousKeysAreRefused(t *testing.T) {
@@ -382,22 +384,107 @@ func TestRuntime_AmbiguousKeysAreRefused(t *testing.T) {
 	}
 }
 
-// TestHasAmbiguousKeys: only two keys of one object that fold the same are ambiguous; the
-// same key in different objects or array elements, or keys that only look alike, aren't.
+// TestHasAmbiguousKeys: in an object decoded into a struct, two keys that fold the same are
+// ambiguous; in any other object (a map, json.RawMessage, a member the type doesn't have),
+// only an exact duplicate is. The same key in different objects or array elements, or keys
+// that only look alike, aren't.
 func TestHasAmbiguousKeys(t *testing.T) {
-	for doc, want := range map[string]bool{
-		`{"a":1,"b":{"a":2},"c":[{"a":3},{"a":4}]}`: false,
-		`{"id":1,"ids":2,"i_d":3,"Id ":4}`:          false,
-		`{"a":1,"A":2}`:                             true,
-		`{"a":1,"a":2}`:                             true,
-		`{"x":{"y":[1,{"k":1,"\u212a":2}]}}`:        true, // the Kelvin sign folds to k
-		`{"x":[{"s":1},{"\u017f":1}]}`:              false,
-		`{"x":{"s":1,"\u017f":1}}`:                  true, // the long s folds to s
-		`{"e":{},"E":[]}`:                           true,
+	type doc struct {
+		A int `json:"a"`
+		X struct {
+			Y []struct {
+				K int `json:"k"`
+			} `json:"y"`
+			S int `json:"s"`
+		} `json:"x"`
+		M   map[string]any  `json:"m"`
+		Raw json.RawMessage `json:"raw"`
+		T   *time.Time      `json:"t"`
+	}
+	for d, want := range map[string]bool{
+		`{"a":1,"x":{"y":[{"k":1},{"k":2}]},"m":{"a":1}}`: false,
+		`{"a":1,"A":2}`:                      true,
+		`{"a":1,"a":2}`:                      true,
+		`{"x":{"y":[1,{"k":1,"\u212a":2}]}}`: true, // the Kelvin sign folds to k
+		`{"x":{"y":[{"s":1},{"\u017f":1}]}}`: false,
+		`{"x":{"s":1,"\u017f":1}}`:           true, // the long s folds to s
+		`{"e":{},"E":[]}`:                    true, // the struct's own keys, known or not
+		`{"m":{"k":1,"K":2}}`:                false,
+		`{"m":{"k":1,"k":2}}`:                true,
+		`{"m":{"deep":[{"a":1,"A":2}]}}`:     false,
+		`{"m":{"deep":[{"a":1,"a":2}]}}`:     true,
+		`{"raw":{"a":1,"A":2}}`:              false,
+		`{"other":{"a":1,"A":2}}`:            false,
+		`{"other":{"a":1,"\u0061":2}}`:       true,  // equal once unescaped
+		`{"x":[{"s":1,"S":2}]}`:              false, // not the type's shape: not decoded
 	} {
-		got, err := hasAmbiguousKeys([]byte(doc))
-		require.NoError(t, err, doc)
-		assert.Equal(t, want, got, doc)
+		got, err := ambiguousKeys([]byte(d), shapeOf(reflect.TypeFor[doc]()))
+		require.NoError(t, err, d)
+		assert.Equal(t, want, got, d)
+	}
+	// The effect document's shape, from effectFields and the SDK's types.
+	for d, want := range map[string]bool{
+		`{"target":{},"Target":{}}`:                                                                true,
+		`{"target":{"identity":"a","IDENTITY":"b"}}`:                                               true,
+		`{"action":{"effect":"a","Effect":"b"}}`:                                                   true,
+		`{"rule":{"kind":"state","Kind":"event"}}`:                                                 true,
+		`{"trigger":{"source":"a","Source":"b"}}`:                                                  true,
+		`{"applied":{"status":"ok","STATUS":"failed"}}`:                                            true,
+		`{"applied":{"links":[{"href":"a","HREF":"b"}]}}`:                                          true,
+		`{"action":{"params":{"Mode":"a","mode":"b"}}}`:                                            false,
+		`{"applied":{"refs":{"ts":"1","TS":"2"}}}`:                                                 false,
+		`{"applied":{"refs":{"ts":"1","ts":"2"}}}`:                                                 true,
+		`{"trigger":{"subjects":[{"document":{"labels":{"Environment":"a","environment":"b"}}}]}}`: false,
+		`{"trigger":{"subjects":[{"id":"s1","ID":"s2"}]}}`:                                         false,
+		`{"trigger":{"subjects":[{"id":"s1","id":"s2"}]}}`:                                         true,
+		`{"exceptions":[{"a":1,"A":2}]}`:                                                           false,
+		`{"effect":{"target":{},"Target":{}}}`:                                                     false, // a wrapper: refused as one
+		`{"effect":{},"Effect":"x"}`:                                                               true,
+	} {
+		got, err := hasAmbiguousKeys([]byte(d))
+		require.NoError(t, err, d)
+		assert.Equal(t, want, got, d)
+	}
+}
+
+// TestRuntime_CaseVariantLabelsAreData: evidence labels that differ only in case (the API
+// stores label names as given) reach an effect's trigger subjects. They are map keys, which
+// every parser matches exactly, so the effect is accepted and applied, delivered or
+// fetched.
+func TestRuntime_CaseVariantLabelsAreData(t *testing.T) {
+	var eff sdktypes.Effect
+	require.NoError(t, json.Unmarshal(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a").Doc, &eff))
+	subject, err := json.Marshal(map[string]any{
+		"id": "6f1c1b8e-0000-4000-8000-000000000001", "title": "S3 bucket", "status": "failure",
+		"labels": map[string]string{"Environment": "prod", "environment": "staging"},
+	})
+	require.NoError(t, err)
+	eff.Trigger.Subjects = []sdktypes.EffectSubject{{ID: "6f1c1b8e-0000-4000-8000-000000000001", Title: "S3 bucket", Document: subject}}
+	doc, err := json.Marshal(eff)
+	require.NoError(t, err)
+	require.Contains(t, string(doc), `"Environment":"prod","environment":"staging"`)
+
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	f.rawEffects = append(f.rawEffects, json.RawMessage(strings.Replace(string(doc), `"id":"e1"`, `"id":"f1"`, 1)))
+	p := &fakePlugin{}
+	rep := &recordingReporter{}
+	r, _ := newAPIRuntime(t, p, f, Options{Reporter: rep})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+
+	e, err := ParseEntry(doc)
+	require.NoError(t, err)
+	assert.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(e))
+	waitUntil(t, "both applied", func() bool { return countPrefix(p.Calls(), "Apply:") == 2 })
+	var applied []string
+	for _, c := range p.Calls() {
+		if strings.HasPrefix(c, "Apply:") {
+			applied = append(applied, c)
+		}
+	}
+	assert.ElementsMatch(t, []string{"Apply:e1:1", "Apply:f1:1"}, applied)
+	for _, r := range rep.Reports() {
+		assert.NotContains(t, r, "target-mismatch")
 	}
 }
 

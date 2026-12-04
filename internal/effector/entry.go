@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"reflect"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -45,11 +46,14 @@ type Entry struct {
 	// from it, not the one the agent checked, so checkTarget refuses such a document. Any
 	// other value (a string, a number, null) can't be unwrapped into an effect, so it isn't.
 	wrapped bool
-	// ambiguous is set when an object anywhere in Doc has two keys equal under Unicode case
-	// folding (an exact duplicate, or "target" and "Target"). The agent reads such a
-	// document as encoding/json does (case-insensitive, last key wins); a plugin with a map,
-	// Python's json or a first-wins parser can read another target, so checkTarget refuses
-	// it.
+	// ambiguous is set when an object the agent decodes into a struct (effectFields: the
+	// effect, its rule, action, target, trigger and applied block) has two keys equal under
+	// Unicode case folding ("target" and "Target"), or any object in Doc has an exact
+	// duplicate key. The agent reads such a document as encoding/json does (struct fields
+	// case-insensitively, the last key winning); a plugin with a map, Python's json or a
+	// first-wins parser can read another target, so checkTarget refuses it. Keys of the
+	// maps and of what the agent doesn't decode (evidence labels in the trigger's subjects,
+	// params, refs) are matched exactly by every parser, so case variants there are data.
 	ambiguous bool
 }
 
@@ -128,6 +132,71 @@ type effectFields struct {
 	Wrapper json.RawMessage `json:"effect"`
 }
 
+// shape is how encoding/json decodes a JSON value into a Go type: a struct (fields, by
+// folded JSON name, each with its value's shape) or a slice or array of them (elem). A nil
+// shape is any other type (a map, json.RawMessage or another json.Unmarshaler, a string, a
+// number, a field the type doesn't have), whose object keys encoding/json matches exactly.
+type shape struct {
+	fields map[string]*shape
+	elem   *shape
+}
+
+// effectShape is effectFields' shape: where encoding/json, as the agent and the plugins
+// decode an effect document, matches keys under case folding.
+var effectShape = shapeOf(reflect.TypeFor[effectFields]())
+
+var unmarshalerType = reflect.TypeFor[json.Unmarshaler]()
+
+func shapeOf(t reflect.Type) *shape {
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+	if t.Implements(unmarshalerType) || reflect.PointerTo(t).Implements(unmarshalerType) {
+		return nil
+	}
+	switch t.Kind() {
+	case reflect.Slice, reflect.Array:
+		if e := shapeOf(t.Elem()); e != nil {
+			return &shape{elem: e}
+		}
+	case reflect.Struct:
+		s := &shape{fields: map[string]*shape{}}
+		addFields(s, t)
+		return s
+	}
+	return nil
+}
+
+// addFields adds t's JSON fields to s, as encoding/json names them (the tag's name, else the
+// field's), embedded structs' fields included.
+func addFields(s *shape, t reflect.Type) {
+	for i := range t.NumField() {
+		f := t.Field(i)
+		tag := f.Tag.Get("json")
+		if tag == "-" {
+			continue
+		}
+		name, _, _ := strings.Cut(tag, ",")
+		if f.Anonymous && name == "" {
+			ft := f.Type
+			for ft.Kind() == reflect.Pointer {
+				ft = ft.Elem()
+			}
+			if ft.Kind() == reflect.Struct {
+				addFields(s, ft)
+				continue
+			}
+		}
+		if !f.IsExported() {
+			continue
+		}
+		if name == "" {
+			name = f.Name
+		}
+		s.fields[foldKey(name)] = shapeOf(f.Type)
+	}
+}
+
 // ParseEntry parses an effect object (the value of "effect" in a delivery). The document
 // is kept byte for byte: plugins get what the API sent, including fields this agent's SDK
 // doesn't know.
@@ -155,17 +224,35 @@ func ParseEntry(doc json.RawMessage) (*Entry, error) {
 		wrapped: bytes.HasPrefix(f.Wrapper, []byte("{")), ambiguous: ambiguous}, nil
 }
 
-// hasAmbiguousKeys walks doc's tokens once and reports whether any object has two keys
-// equal under the case folding encoding/json matches field names with (foldKey). doc has
-// already been decoded, so it is valid JSON within encoding/json's nesting limit.
+// hasAmbiguousKeys reports whether doc, an effect document, has two keys that encoding/json
+// could match to the same field of effectFields (equal under case folding, in an object it
+// decodes into a struct), or an exact duplicate key in any object.
 func hasAmbiguousKeys(doc []byte) (bool, error) {
+	return ambiguousKeys(doc, effectShape)
+}
+
+// ambiguousKeys walks doc's tokens once, following root: an object decoded into a struct
+// can't have two keys that fold the same (foldKey), any other object two equal keys. doc has
+// already been decoded, so it is valid JSON within encoding/json's nesting limit.
+func ambiguousKeys(doc []byte, root *shape) (bool, error) {
 	dec := json.NewDecoder(bytes.NewReader(doc))
 	type frame struct {
 		object bool
-		key    bool // the next token in this object is a key
+		shape  *shape // an object: the struct it's decoded into (nil: keys match exactly); an array: its elements'
+		key    bool   // the next token in this object is a key
 		keys   map[string]struct{}
+		member *shape // the shape of the current member's value
 	}
 	var stack []*frame
+	valueShape := func() *shape {
+		if len(stack) == 0 {
+			return root
+		}
+		if top := stack[len(stack)-1]; top.object {
+			return top.member
+		}
+		return stack[len(stack)-1].shape
+	}
 	for {
 		tok, err := dec.Token()
 		if errors.Is(err, io.EOF) {
@@ -179,20 +266,33 @@ func hasAmbiguousKeys(doc []byte) (bool, error) {
 			top = stack[len(stack)-1]
 		}
 		if k, isKey := tok.(string); isKey && top != nil && top.object && top.key {
-			fk := foldKey(k)
-			if _, ok := top.keys[fk]; ok {
+			id := k
+			top.member = nil
+			if top.shape != nil {
+				id = foldKey(k)
+				top.member = top.shape.fields[id]
+			}
+			if _, ok := top.keys[id]; ok {
 				return true, nil
 			}
-			top.keys[fk] = struct{}{}
+			top.keys[id] = struct{}{}
 			top.key = false
 			continue
 		}
 		switch tok {
 		case json.Delim('{'):
-			stack = append(stack, &frame{object: true, key: true, keys: map[string]struct{}{}})
+			s := valueShape()
+			if s != nil && s.fields == nil {
+				s = nil // an object where the type has a slice: not decoded
+			}
+			stack = append(stack, &frame{object: true, shape: s, key: true, keys: map[string]struct{}{}})
 			continue
 		case json.Delim('['):
-			stack = append(stack, &frame{})
+			var elem *shape
+			if s := valueShape(); s != nil {
+				elem = s.elem
+			}
+			stack = append(stack, &frame{shape: elem})
 			continue
 		case json.Delim('}'), json.Delim(']'):
 			stack = stack[:len(stack)-1]

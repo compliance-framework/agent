@@ -140,9 +140,10 @@ change here must keep working with them.
   `"effect"` member: the agent checks that target, and refuses (403 `target-mismatch`, or,
   when fetched, held and reported failed, never passed to the plugin) a document with a
   top-level `"effect"` member whose value is an object, in any letter case (encoding/json
-  matches `"Effect"` to an `effect` field). It also refuses a document with an object holding two keys equal under
-  case folding, anywhere (`target` and `Target`, or an exact duplicate): parsers disagree
-  on which one wins.
+  matches `"Effect"` to an `effect` field). It also refuses a document with two keys equal under case folding in an
+  object it decodes into a struct (`target` and `Target`; the set comes from `effectFields`' types), or an exact
+  duplicate key in any object: parsers disagree on which one wins. Map keys (evidence labels, params, refs) are
+  matched exactly by every parser, so case variants there are accepted.
 - `applied.refs` and `applied.links` in an effect document are untrusted: data round-tripped
   through the API, never checked by the agent, which checks only the target. A plugin must
   never let them choose or widen the target, and must check that any target-like value in

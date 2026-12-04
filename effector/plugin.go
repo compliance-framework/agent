@@ -14,9 +14,11 @@
 // target.scheme, target.value): don't unwrap an "effect" member. The agent checks that
 // target against the operator's config before calling the plugin, and refuses a document
 // with a top-level "effect" member whose value is an object, in any letter case ("Effect"
-// too: encoding/json matches field names case-insensitively), or with an object holding
-// two keys equal under case folding ("target" and "Target", or an exact duplicate), since
-// parsers disagree on which one wins.
+// too: encoding/json matches field names case-insensitively), with two keys equal under
+// case folding in the effect object or its rule, action, target, trigger or applied block
+// ("target" and "Target"), or with an exact duplicate key in any object, since parsers
+// disagree on which one wins. Keys of maps (evidence labels, params, refs) are data: case
+// variants there are passed on as they are.
 //
 // Refs and links: the applied block of an effect document carries the refs (merged key by
 // key, a null value removing the key) and the links the plugin returned for the effect from
