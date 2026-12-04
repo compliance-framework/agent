@@ -1,6 +1,10 @@
 package effector
 
 import (
+	"encoding/json"
+	"fmt"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -107,4 +111,61 @@ func TestStore_ReportMergedDuringAFetchSurvivesReplace(t *testing.T) {
 	mark = s.Mark()
 	s.Replace([]*Entry{effectDoc("a", 2, "updated", "active", "x:y")}, mark)
 	assert.Equal(t, int64(2), s.Generation("a"))
+}
+
+// subjectsEffect is an effect document of about size bytes, most of it in its trigger's
+// subject documents, as the API sends a rule with large subjects.
+func subjectsEffect(t testing.TB, id string, size int) []byte {
+	t.Helper()
+	e := apiEffect(id, 1, 0, "activated", "active")
+	var subjects []any
+	for i := 0; i*5000 < size; i++ {
+		subjects = append(subjects, map[string]any{"id": fmt.Sprintf("s%d", i), "title": "subject",
+			"document": map[string]any{"blob": strings.Repeat("x", 4800)}})
+	}
+	e["trigger"] = map[string]any{"source": "evidence", "subjects": subjects, "event": map[string]any{"type": "t", "document": map[string]any{"blob": "y"}}}
+	e["exceptions"] = []any{map[string]any{"kind": "risk", "ref": "r1"}}
+	raw, err := json.Marshal(e)
+	require.NoError(t, err)
+	return raw
+}
+
+// TestStore_HeldEffectsKeepTheirDocumentOnce: an entry keeps the document as the API sent
+// it and parses only what the agent reads, not the trigger's subjects and their documents,
+// so the store holds about one copy of every document: 2.16 copies before (Z5).
+func TestStore_HeldEffectsKeepTheirDocumentOnce(t *testing.T) {
+	raw := subjectsEffect(t, "e0", 30000)
+	e, err := ParseEntry(raw)
+	require.NoError(t, err)
+	assert.Equal(t, raw, []byte(e.Doc))
+	assert.Equal(t, "evidence", e.Effect.Trigger.Source)
+	assert.Nil(t, e.Effect.Trigger.Subjects)
+	assert.Nil(t, e.Effect.Trigger.Event)
+	assert.Nil(t, e.Effect.Exceptions)
+	assert.Equal(t, "notify-platform", e.Action())
+	assert.Equal(t, "slack-channel:#platform-a", e.Effect.Target.Identity)
+
+	const n, size = 300, 30000
+	docs := make([][]byte, n)
+	total := 0
+	for i := range docs {
+		docs[i] = subjectsEffect(t, fmt.Sprintf("e%d", i), size)
+		total += len(docs[i])
+	}
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	s := NewStore()
+	for _, doc := range docs {
+		e, err := ParseEntry(doc)
+		require.NoError(t, err)
+		s.Offer(e)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	held := float64(after.HeapAlloc) - float64(before.HeapAlloc)
+	t.Logf("%d documents, %.1f MiB: the store holds %.1f MiB (%.2fx)", n, float64(total)/(1<<20), held/(1<<20), held/float64(total))
+	assert.Less(t, held/float64(total), 1.4, "the store holds more than one copy of the documents")
+	runtime.KeepAlive(docs)
+	runtime.KeepAlive(s)
 }

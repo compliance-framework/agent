@@ -26,6 +26,8 @@ const (
 // Entry is one effect the agent holds: the latest generation it received, as the effect
 // document (the JSON of the effect object) and parsed.
 type Entry struct {
+	// Effect is the parsed effect: only the fields the agent reads (effectFields). The rest,
+	// the trigger's subjects and their documents included, is only in Doc.
 	Effect sdktypes.Effect
 	// Doc is the effect object as JSON, passed to plugins as EffectRequest.effect_document.
 	Doc json.RawMessage
@@ -105,39 +107,52 @@ func (e *Entry) Method() string {
 	return MethodApply
 }
 
+// effectFields is what the agent reads of an effect document. ParseEntry decodes only
+// these, so the trigger's subjects and event (with their documents), the exceptions and the
+// links stay in Doc alone instead of in a second, parsed copy of every held effect.
+type effectFields struct {
+	ID         string                `json:"id"`
+	Generation int64                 `json:"generation"`
+	Transition string                `json:"transition"`
+	State      string                `json:"state"`
+	Rule       sdktypes.EffectRule   `json:"rule"`
+	Action     sdktypes.EffectAction `json:"action"`
+	Target     sdktypes.EffectTarget `json:"target"`
+	Trigger    struct {
+		Source string `json:"source"`
+	} `json:"trigger"`
+	Applied *sdktypes.EffectApplied `json:"applied"`
+	// Wrapper is a top-level "effect" member, matched as encoding/json, which plugins
+	// unwrap with, matches it: under Unicode case folding ("Effect" too). Two such keys make
+	// the document ambiguous (hasAmbiguousKeys) whatever their values.
+	Wrapper json.RawMessage `json:"effect"`
+}
+
 // ParseEntry parses an effect object (the value of "effect" in a delivery). The document
 // is kept byte for byte: plugins get what the API sent, including fields this agent's SDK
 // doesn't know.
 func ParseEntry(doc json.RawMessage) (*Entry, error) {
-	var e sdktypes.Effect
-	if err := json.Unmarshal(doc, &e); err != nil {
+	var f effectFields
+	if err := json.Unmarshal(doc, &f); err != nil {
 		return nil, fmt.Errorf("decode effect: %w", err)
 	}
-	if e.ID == "" {
+	if f.ID == "" {
 		return nil, fmt.Errorf("effect has no id")
 	}
-	if e.Action.EffectorAction == "" {
-		return nil, fmt.Errorf("effect %s has no action.effector-action", e.ID)
-	}
-	var top map[string]json.RawMessage
-	if err := json.Unmarshal(doc, &top); err != nil {
-		return nil, fmt.Errorf("decode effect: %w", err)
-	}
-	wrapped := false
-	for k, v := range top {
-		// encoding/json, which plugins unwrap with, matches a field name to a key under
-		// Unicode case folding ("Effect" fills an `json:"effect"` field): so does this. Two
-		// such keys make the document ambiguous (hasAmbiguousKeys) whatever their values.
-		if strings.EqualFold(k, "effect") && bytes.HasPrefix(v, []byte("{")) {
-			wrapped = true
-			break
-		}
+	if f.Action.EffectorAction == "" {
+		return nil, fmt.Errorf("effect %s has no action.effector-action", f.ID)
 	}
 	ambiguous, err := hasAmbiguousKeys(doc)
 	if err != nil {
 		return nil, fmt.Errorf("decode effect: %w", err)
 	}
-	return &Entry{Effect: e, Doc: append(json.RawMessage(nil), doc...), wrapped: wrapped, ambiguous: ambiguous}, nil
+	e := sdktypes.Effect{
+		ID: f.ID, Generation: f.Generation, Transition: f.Transition, State: f.State,
+		Rule: f.Rule, Action: f.Action, Target: f.Target,
+		Trigger: sdktypes.EffectTrigger{Source: f.Trigger.Source}, Applied: f.Applied,
+	}
+	return &Entry{Effect: e, Doc: append(json.RawMessage(nil), doc...),
+		wrapped: bytes.HasPrefix(f.Wrapper, []byte("{")), ambiguous: ambiguous}, nil
 }
 
 // hasAmbiguousKeys walks doc's tokens once and reports whether any object has two keys
@@ -215,5 +230,8 @@ func EntryFromEffect(e sdktypes.Effect) (*Entry, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Only what ParseEntry keeps: the rest is in doc.
+	e.Trigger = sdktypes.EffectTrigger{Source: e.Trigger.Source}
+	e.Exceptions, e.Links, e.ActiveSince, e.RepeatCount = nil, nil, nil, 0
 	return &Entry{Effect: e, Doc: doc}, nil
 }
