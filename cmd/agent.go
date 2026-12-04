@@ -566,7 +566,8 @@ func (ar *AgentRunner) buildAPIClient(config *agentConfig, logger hclog.Logger) 
 		)
 	}
 
-	return sdk.NewClient(ar.httpClient, clientConfig)
+	// HeaderClient lets the effector runtime's raw effects list send its protocol header.
+	return sdk.NewClient(effectorrt.HeaderClient(ar.httpClient), clientConfig)
 }
 
 func (ar *AgentRunner) getAPIClient() *sdk.Client {

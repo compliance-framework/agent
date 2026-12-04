@@ -146,16 +146,19 @@ func apiEffect(id string, gen, applied int64, transition, state string) map[stri
 	return e
 }
 
-// newAPIRuntime returns a runtime (not started) whose API is the sdk's effector client on f.
+// newAPIRuntime returns a runtime (not started) whose API is f through the SDK, wired as the
+// agent wires it (NewSDKAPI, HeaderClient), so f checks every request's auth and protocol
+// header, the raw effects list's included.
 func newAPIRuntime(t *testing.T, p *fakePlugin, f *fakeAPI, opts Options) (*Runtime, *sdk.Client) {
 	t.Helper()
 	srv := httptest.NewServer(f.handler())
 	t.Cleanup(srv.Close)
-	client := sdk.NewClient(srv.Client(), &sdk.Config{BaseURL: srv.URL, AgentAuth: &sdk.AgentAuthConfig{
+	client := sdk.NewClient(HeaderClient(srv.Client()), &sdk.Config{BaseURL: srv.URL, AgentAuth: &sdk.AgentAuthConfig{
 		ClientID: "123e4567-e89b-12d3-a456-426614174000", ClientSecret: "s",
 	}})
 	opts.Launcher = &fakeLauncher{plugin: p}
-	opts.API = func() API { return client.Effector }
+	api := NewSDKAPI(client.Effector, client.NewRequest)
+	opts.API = func() API { return api }
 	opts.InstanceID = uuid.MustParse("7d3f7a4e-8a68-4f57-9a8f-3b8f0b9d6c11")
 	opts.BootstrapRetryBase = 10 * time.Millisecond
 	opts.DisableReconcileTimers = true

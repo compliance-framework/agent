@@ -23,6 +23,7 @@ import (
 	"time"
 
 	effectorrt "github.com/compliance-framework/agent/internal/effector"
+	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
 )
 
@@ -63,6 +64,10 @@ func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		effectorRoute := strings.HasPrefix(r.URL.Path, "/api/agent/effects") || strings.HasSuffix(r.URL.Path, "/effector")
+		if got := r.Header.Get(sdktypes.EffectorProtocolHeader); effectorRoute && got != sdktypes.EffectorProtocolVersion {
+			t.Errorf("%s %s: protocol header %q", r.Method, r.URL.Path, got)
+		}
 		switch {
 		case r.URL.Path == "/api/auth/agent/token":
 			_, _ = w.Write([]byte(`{"access_token":"t","token_type":"bearer","expires_in":3600}`))

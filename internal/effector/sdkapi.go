@@ -9,6 +9,7 @@ import (
 	"net/url"
 
 	"github.com/compliance-framework/api/sdk"
+	sdktypes "github.com/compliance-framework/api/sdk/types"
 )
 
 // maxEffectsPageBytes bounds one effects list page (the SDK's limit).
@@ -24,9 +25,50 @@ type sdkAPI struct {
 	request RequestFunc
 }
 
-// NewSDKAPI wraps the SDK's effector client and its authenticated request function.
+// NewSDKAPI wraps the SDK's effector client and its authenticated request function. The
+// request function's *http.Client must use HeaderTransport (see HeaderClient), so the raw
+// effects list carries ccf-effector-protocol like the SDK's effector calls do.
 func NewSDKAPI(effector API, request RequestFunc) API {
 	return sdkAPI{API: effector, request: request}
+}
+
+type requestHeadersKey struct{}
+
+// withRequestHeaders returns ctx carrying headers that HeaderTransport adds to a request
+// sent with it (the SDK's NewRequest takes no headers).
+func withRequestHeaders(ctx context.Context, h http.Header) context.Context {
+	return context.WithValue(ctx, requestHeadersKey{}, h)
+}
+
+// headerTransport adds the headers a request's context carries (withRequestHeaders).
+type headerTransport struct{ base http.RoundTripper }
+
+func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	h, _ := req.Context().Value(requestHeadersKey{}).(http.Header)
+	if len(h) == 0 {
+		return base.RoundTrip(req)
+	}
+	req = req.Clone(req.Context())
+	for k, v := range h {
+		req.Header[k] = v
+	}
+	return base.RoundTrip(req)
+}
+
+// HeaderClient returns a copy of c (http.DefaultClient when nil) whose transport adds the
+// headers a request's context carries, for the SDK client NewSDKAPI's request function
+// belongs to. Other requests are sent unchanged.
+func HeaderClient(c *http.Client) *http.Client {
+	if c == nil {
+		c = http.DefaultClient
+	}
+	out := *c
+	out.Transport = headerTransport{base: c.Transport}
+	return &out
 }
 
 // ListAllEffectsRaw pages through GET /api/agent/effects and returns each effect object as
@@ -67,7 +109,8 @@ func (a sdkAPI) ListAllEffectsRaw(ctx context.Context, plugin, state string) ([]
 }
 
 func (a sdkAPI) listPage(ctx context.Context, path string) ([]json.RawMessage, string, error) {
-	resp, err := a.request(ctx, http.MethodGet, path, nil)
+	h := http.Header{sdktypes.EffectorProtocolHeader: {sdktypes.EffectorProtocolVersion}}
+	resp, err := a.request(withRequestHeaders(ctx, h), http.MethodGet, path, nil)
 	if err != nil {
 		return nil, "", err
 	}
