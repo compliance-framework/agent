@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -122,6 +123,50 @@ func TestRuntime_StopAcceptingDuringConfigChange(t *testing.T) {
 	assert.Equal(t, DeliveryOutcome{http.StatusServiceUnavailable, "shutting-down"}, r.Accept(effectDoc("e2", 1, "activated", "active", "slack-channel:#platform-b")))
 	releaseCall()
 	require.NoError(t, <-changed)
+}
+
+// slowReporter takes took per report, as an HTTP round trip does, and gives up when its ctx
+// is done.
+type slowReporter struct {
+	took     time.Duration
+	mu       sync.Mutex
+	accepted []string
+}
+
+func (r *slowReporter) Report(ctx context.Context, id string, _ int64, res *proto.Result, _ time.Time) error {
+	select {
+	case <-time.After(r.took):
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.accepted = append(r.accepted, id+":"+res.GetStatus())
+	return nil
+}
+
+func (r *slowReporter) Accepted() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.accepted)
+}
+
+// TestRuntime_ShutdownSendsTheDrainedCallsReports: Shutdown waits for the calls in flight,
+// and their status reports reach the API before it stops.
+func TestRuntime_ShutdownSendsTheDrainedCallsReports(t *testing.T) {
+	inCall := make(chan struct{})
+	p := &fakePlugin{apply: func(context.Context, map[string]any) (*proto.Result, error) {
+		close(inCall)
+		time.Sleep(200 * time.Millisecond)
+		return &proto.Result{Status: ef.StatusApplied, Message: "posted"}, nil
+	}}
+	rep := &slowReporter{took: 50 * time.Millisecond}
+	r, _ := newTestRuntime(t, p, rep)
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	<-inCall
+	r.StopAccepting()
+	r.Shutdown(context.Background())
+	assert.Equal(t, []string{"e1:applied"}, rep.Accepted(), "the drained call's report was sent")
 }
 
 // TestRuntime_ValuePatternAnchored: a value_pattern written without anchors still has to

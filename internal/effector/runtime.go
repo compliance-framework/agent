@@ -341,7 +341,8 @@ func (r *Runtime) StopAccepting() {
 }
 
 // Shutdown stops accepting deliveries (503, /readyz fails), lets in-flight calls finish up
-// to their timeout, then stops the plugins and the listener.
+// to their timeout, sends their status reports (up to reportSettleTimeout, within ctx),
+// then stops the plugins and the listener.
 func (r *Runtime) Shutdown(ctx context.Context) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -351,6 +352,8 @@ func (r *Runtime) Shutdown(ctx context.Context) {
 	r.setClosing(true)
 	r.ready.Store(false)
 	r.stopAllLocked(ctx)
+	// The outbox sends on r.ctx: the drained calls' reports go out before it is cancelled.
+	r.settleReports(ctx)
 	r.stopServices(ctx)
 	r.cancel()
 	if o := r.outbox.Load(); o != nil {
