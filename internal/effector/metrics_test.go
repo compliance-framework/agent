@@ -2,9 +2,11 @@ package effector
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -112,4 +114,39 @@ func TestStaleCheckEvery(t *testing.T) {
 	assert.Equal(t, defaultStaleCheckEvery, r.staleCheckEvery(15*time.Minute))
 	r.opts.StalenessCheckInterval = 10 * time.Millisecond
 	assert.Equal(t, 10*time.Millisecond, r.staleCheckEvery(15*time.Minute))
+}
+
+// TestRuntime_AcceptDoesNotWalkTheHeldSet: storing a delivery doesn't walk every held effect
+// (the held gauge is counted when the metrics are scraped), so what an Accept allocates
+// doesn't grow with the effects held: the same with ~5,000 held as with ~250.
+func TestRuntime_AcceptDoesNotWalkTheHeldSet(t *testing.T) {
+	r, _ := newTestRuntime(t, &fakePlugin{}, &recordingReporter{})
+	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.Pause() }) // Accept alone, no plugin calls
+	next := 0
+	accept := func(n int) {
+		for range n {
+			if out := r.Accept(effectDoc(fmt.Sprintf("e%06d", next), 1, "activated", "active", "slack-channel:#platform-a")); out.Status != http.StatusAccepted {
+				t.Fatalf("accept e%06d: %+v", next, out)
+			}
+			next++
+		}
+	}
+	const n = 200
+	bytesPerAccept := func() uint64 {
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		accept(n)
+		runtime.ReadMemStats(&after)
+		return (after.TotalAlloc - before.TotalAlloc) / n
+	}
+	accept(50)
+	small := bytesPerAccept()
+	accept(5000)
+	large := bytesPerAccept()
+	t.Logf("bytes per Accept: %d with ~250 held, %d with ~5,250 held", small, large)
+	assert.Less(t, large, small+16<<10, "an Accept allocates for every held effect")
+
+	held := r.heldCounts()
+	assert.Equal(t, map[string]int{"slack": next}, held, "the gauge counts every held effect on scrape")
 }

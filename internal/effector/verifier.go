@@ -51,8 +51,9 @@ type Verifier struct {
 	mu   sync.RWMutex
 	keys map[string]ed25519.PublicKey // kid -> key
 
-	seenMu sync.Mutex
-	seen   map[string]time.Time
+	seenMu     sync.Mutex
+	seen       map[string]time.Time
+	lastPruned time.Time
 }
 
 func (v *Verifier) now() time.Time {
@@ -166,7 +167,9 @@ func (v *Verifier) Seen(id string) bool {
 	return ok && v.now().Sub(t) < v.seenTTL()
 }
 
-// Remember records an accepted webhook-id, pruning expired ones.
+// Remember records an accepted webhook-id, pruning expired ones at most once a minute (or
+// once a TTL, when shorter): a prune walks every id seen within the TTL. Seen checks the
+// TTL itself, so an expired id kept until the next prune is not a replay.
 func (v *Verifier) Remember(id string) {
 	v.seenMu.Lock()
 	defer v.seenMu.Unlock()
@@ -174,9 +177,13 @@ func (v *Verifier) Remember(id string) {
 	if v.seen == nil {
 		v.seen = map[string]time.Time{}
 	}
-	for k, t := range v.seen {
-		if now.Sub(t) >= v.seenTTL() {
-			delete(v.seen, k)
+	ttl := v.seenTTL()
+	if now.Sub(v.lastPruned) >= min(time.Minute, ttl) {
+		v.lastPruned = now
+		for k, t := range v.seen {
+			if now.Sub(t) >= ttl {
+				delete(v.seen, k)
+			}
 		}
 	}
 	v.seen[id] = now

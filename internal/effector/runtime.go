@@ -145,7 +145,7 @@ func New(opts Options) *Runtime {
 	if opts.Reporter == nil && opts.API != nil {
 		r.opts.Reporter = apiReporter{r: r}
 	}
-	r.metrics = NewMetrics(r.LastContact)
+	r.metrics = NewMetrics(r.LastContact, r.heldCounts)
 	r.sup = &Supervisor{
 		Launcher:      opts.Launcher,
 		Logger:        opts.Logger,
@@ -465,7 +465,6 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	case OfferDuplicate:
 		return DeliveryOutcome{Status: http.StatusAccepted}
 	}
-	r.updateHeld()
 	rt.q.Enqueue(Task{EffectID: e.ID(), Generation: e.Generation()})
 	return DeliveryOutcome{Status: http.StatusAccepted}
 }
@@ -475,9 +474,7 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 // forcing a full resync for every refused generation. Nothing calls the plugin for it:
 // execFor and entriesFor refuse it too.
 func (r *Runtime) holdRefused(e *Entry) {
-	if r.store.Offer(e) == OfferStored {
-		r.updateHeld()
-	}
+	r.store.Offer(e)
 }
 
 // Reasons checkTarget refuses an effect's target for (403 to a delivery).

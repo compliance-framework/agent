@@ -174,7 +174,6 @@ func (o *outbox) send(s *outSlot, p *pendingReport) {
 			// an effect the API no longer has (404) is dropped whatever its status.
 			if isFinal(p.e, p.res.GetStatus()) || errors.Is(err, sdk.ErrEffectNotFound) {
 				r.store.Remove(p.e.ID(), p.e.Generation())
-				r.updateHeld()
 			}
 			return
 		case errors.Is(err, ErrReportRejected):

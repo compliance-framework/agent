@@ -277,7 +277,6 @@ func (r *Runtime) Fetch(ctx context.Context) ([]*Entry, []*Entry, error) {
 	}
 	r.Contacted()
 	changed := r.store.Replace(entries, mark)
-	r.updateHeld()
 	r.logger.Info("Fetched effects", "count", len(entries), "changed", len(changed))
 	return entries, changed, nil
 }

@@ -16,13 +16,28 @@ type Metrics struct {
 	rejected    *prometheus.CounterVec
 	calls       *prometheus.CounterVec
 	callLatency *prometheus.HistogramVec
-	held        *prometheus.GaugeVec
 	restarts    *prometheus.CounterVec
 }
 
+// heldCollector exports ccf_effector_effects_held, counted when the metrics are scraped
+// instead of on every delivery (a count walks every held effect).
+type heldCollector struct {
+	desc *prometheus.Desc
+	held func() map[string]int
+}
+
+func (c heldCollector) Describe(ch chan<- *prometheus.Desc) { ch <- c.desc }
+
+func (c heldCollector) Collect(ch chan<- prometheus.Metric) {
+	for plugin, n := range c.held() {
+		ch <- prometheus.MustNewConstMetric(c.desc, prometheus.GaugeValue, float64(n), plugin)
+	}
+}
+
 // NewMetrics registers the metrics in a new registry (with the Go and process collectors).
-// lastContact returns the time of the last successful API call (zero if none yet).
-func NewMetrics(lastContact func() time.Time) *Metrics {
+// lastContact returns the time of the last successful API call (zero if none yet); held
+// returns the effects held in memory by plugin, called on each scrape.
+func NewMetrics(lastContact func() time.Time, held func() map[string]int) *Metrics {
 	m := &Metrics{
 		Registry: prometheus.NewRegistry(),
 		deliveries: prometheus.NewCounter(prometheus.CounterOpts{
@@ -42,10 +57,6 @@ func NewMetrics(lastContact func() time.Time) *Metrics {
 			Help:    "Latency of calls into effector plugins.",
 			Buckets: prometheus.ExponentialBuckets(0.01, 4, 9),
 		}, []string{"plugin", "method"}),
-		held: prometheus.NewGaugeVec(prometheus.GaugeOpts{
-			Name: "ccf_effector_effects_held",
-			Help: "Effects held in memory, by plugin.",
-		}, []string{"plugin"}),
 		restarts: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "ccf_effector_plugin_restarts_total",
 			Help: "Effector plugin restarts after a crash or a failed ping.",
@@ -61,7 +72,11 @@ func NewMetrics(lastContact func() time.Time) *Metrics {
 		}
 		return time.Since(t).Seconds()
 	})
-	m.Registry.MustRegister(m.deliveries, m.rejected, m.calls, m.callLatency, m.held, m.restarts, since,
+	heldEffects := heldCollector{
+		desc: prometheus.NewDesc("ccf_effector_effects_held", "Effects held in memory, by plugin.", []string{"plugin"}, nil),
+		held: held,
+	}
+	m.Registry.MustRegister(m.deliveries, m.rejected, m.calls, m.callLatency, heldEffects, m.restarts, since,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
@@ -82,12 +97,6 @@ func (m *Metrics) call(plugin, method, result string, d time.Duration) {
 	if m != nil {
 		m.calls.WithLabelValues(plugin, method, result).Inc()
 		m.callLatency.WithLabelValues(plugin, method).Observe(d.Seconds())
-	}
-}
-
-func (m *Metrics) setHeld(plugin string, n int) {
-	if m != nil {
-		m.held.WithLabelValues(plugin).Set(float64(n))
 	}
 }
 

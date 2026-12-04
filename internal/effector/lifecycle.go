@@ -130,7 +130,6 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 
 	r.cfg.Store(&applied)
 	r.registry.Store(NewRegistry(&applied))
-	r.updateHeld()
 	for _, name := range touched {
 		if rt := r.plugin(name); rt != nil {
 			rt.changing.Store(false)

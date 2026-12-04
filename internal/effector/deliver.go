@@ -100,20 +100,27 @@ func (r *Runtime) accepted(p *pendingReport) {
 	}
 	if isFinal(p.e, p.res.GetStatus()) {
 		r.store.Remove(p.e.ID(), p.e.Generation())
-		r.updateHeld()
 	}
 }
 
-// updateHeld refreshes the held-effects gauge.
-func (r *Runtime) updateHeld() {
+// heldCounts counts the effects held in memory by plugin (every plugin, zero included), for
+// the held-effects gauge. It walks every held effect, so it runs when the metrics are
+// scraped, not on every delivery.
+func (r *Runtime) heldCounts() map[string]int {
 	counts := map[string]int{}
+	r.forEachPlugin(func(name string, _ *pluginRT) { counts[name] = 0 })
 	reg := r.registry.Load()
+	if reg == nil {
+		return counts
+	}
 	for _, e := range r.store.Filter(nil) {
 		if a, ok := reg.Action(e.Action()); ok {
-			counts[a.Plugin]++
+			if _, ok := counts[a.Plugin]; ok {
+				counts[a.Plugin]++
+			}
 		}
 	}
-	r.forEachPlugin(func(name string, _ *pluginRT) { r.metrics.setHeld(name, counts[name]) })
+	return counts
 }
 
 // isFinal reports whether, after reporting status for e, the API no longer holds e

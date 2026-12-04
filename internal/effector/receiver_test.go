@@ -148,6 +148,30 @@ func TestVerifier_Vectors(t *testing.T) {
 	assert.False(t, v.Seen("dlv_1"), "remembered past the TTL")
 }
 
+// TestVerifier_SeenIsPrunedAtMostOnceAMinute: Remember doesn't walk every remembered
+// webhook-id on each delivery: expired ids are pruned at most once a minute, and an expired
+// id kept until then is still not Seen.
+func TestVerifier_SeenIsPrunedAtMostOnceAMinute(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	t0 := now
+	v := &Verifier{Now: func() time.Time { return now }}
+	at := func(d time.Duration, id string) {
+		now = t0.Add(d)
+		v.Remember(id)
+	}
+	at(0, "a")                             // pruned (nothing to prune)
+	at(30*time.Second, "b")                // not pruned
+	at(10*time.Minute+10*time.Second, "c") // pruned: a is past the TTL
+	assert.Len(t, v.seen, 2, "a pruned")
+	at(10*time.Minute+40*time.Second, "d") // 30s after the last prune: b, past the TTL, is kept
+	assert.Len(t, v.seen, 3, "pruned again within a minute")
+	assert.False(t, v.Seen("b"), "an expired id is not Seen before it is pruned")
+	assert.True(t, v.Seen("c"))
+	at(11*time.Minute+10*time.Second, "e") // a minute after the last prune: b is pruned
+	assert.Len(t, v.seen, 3, "b pruned")
+	assert.NotContains(t, v.seen, "b")
+}
+
 // TestVerifier_SignatureCheckingIsBounded: an unsigned request can't make Verify hash its
 // body once per signature in the header. A header with more than MaxSignatureParts parts is
 // refused before any check, a part that isn't an Ed25519 signature's size isn't checked, and
