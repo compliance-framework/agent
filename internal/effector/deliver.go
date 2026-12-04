@@ -109,8 +109,8 @@ func (r *Runtime) produced(e *Entry, res *proto.Result) {
 
 // report queues a result for the API (see outbox: in order per effect, retried until the
 // API accepts or refuses it), dropping it when a newer generation is held. A report carries
-// the refs and links the plugin returned that the API hasn't accepted yet (Store.WithLocal),
-// so those of a dropped report reach the API with the effect's next one.
+// the refs and links the plugin returned that no document from the API reflects yet
+// (Store.WithLocal), so those of a dropped report reach the API with the effect's next one.
 func (r *Runtime) report(e *Entry, res *proto.Result) {
 	if held := r.store.Generation(e.ID()); held > e.Generation() {
 		r.logger.Debug("Dropping a report for an older generation", "effect", e.ID(), "generation", e.Generation(), "held", held)
@@ -137,7 +137,6 @@ func (r *Runtime) accepted(p *pendingReport) {
 	if err := r.store.MergeApplied(p.e.ID(), p.e.Generation(), p.res, p.at); err != nil {
 		r.logger.Warn("Could not merge the reported status into the held effect", "effect", p.e.ID(), "error", err)
 	}
-	r.store.Settle(p.e.ID(), p.local)
 	if isFinal(p.e, p.res.GetStatus()) {
 		r.store.Remove(p.e.ID(), p.e.Generation())
 	}

@@ -29,9 +29,9 @@ var ErrReportRejected = errors.New("effector: status report rejected")
 type pendingReport struct {
 	e   *Entry
 	res *proto.Result
-	// local is the effect's local record res carries (Store.WithLocal), settled once the API
-	// accepts or rejects res.
-	local *proto.Result
+	// local is the effect's local record res carries (Store.WithLocal), settled if the API
+	// rejects res.
+	local *localRecord
 	at    time.Time
 }
 
@@ -74,7 +74,7 @@ func newOutbox(r *Runtime, ctx context.Context) *outbox {
 }
 
 // submit queues a report for e's generation.
-func (o *outbox) submit(e *Entry, res, local *proto.Result) {
+func (o *outbox) submit(e *Entry, res *proto.Result, local *localRecord) {
 	p := &pendingReport{e: e, res: res, local: local, at: time.Now().UTC()}
 	o.mu.Lock()
 	defer o.mu.Unlock()

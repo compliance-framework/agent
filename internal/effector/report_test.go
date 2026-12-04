@@ -628,9 +628,67 @@ func TestStore_ProducedRefsOutliveTheAPIsDocuments(t *testing.T) {
 	assert.Equal(t, int64(1), held.produced)
 	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 2, "activated", "active", target)))
 	assert.Equal(t, "m1", refOf(s), "merged into the newer generation's document")
-	res, local := s.WithLocal("e1", &proto.Result{Status: ef.StatusApplied})
+	res, _ := s.WithLocal("e1", &proto.Result{Status: ef.StatusApplied})
 	assert.Equal(t, "m1", res.GetRefs().GetFields()["msg"].GetStringValue(), "carried by the next report")
-	s.Settle("e1", local)
+	// The API accepted that report (2): a document it built before still lacks the refs.
+	require.NoError(t, s.MergeApplied("e1", 2, res, time.Now()))
 	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 3, "activated", "active", target)))
-	assert.Nil(t, refOf(s), "once settled, the API's document is the record")
+	assert.Equal(t, "m1", refOf(s), "merged into a document the API built before it accepted them")
+	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 4, "activated", "active", target), 1, map[string]any{"msg": "m1"})))
+	assert.Equal(t, "m1", refOf(s), "a document reflecting a report for generation 1")
+	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 5, "activated", "active", target)))
+	assert.Nil(t, refOf(s), "once a document reflected them, the API's document is the record")
+	_, local := s.WithLocal("e1", &proto.Result{Status: ef.StatusApplied})
+	assert.Nil(t, local)
+
+	// A report the API refused for good settles the record: later reports don't carry it.
+	require.NoError(t, s.MergeProduced("e1", 5, &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"msg": "m5"})}))
+	_, local = s.WithLocal("e1", &proto.Result{Status: ef.StatusApplied})
+	require.NotNil(t, local)
+	s.Settle("e1", local)
+	res, _ = s.WithLocal("e1", &proto.Result{Status: ef.StatusApplied})
+	assert.Nil(t, res.GetRefs())
+}
+
+// withAppliedDoc is e's document with an applied block at generation gen with refs, as the
+// API builds it once it has accepted a report for gen.
+func withAppliedDoc(t *testing.T, e *Entry, gen int64, refs map[string]any) *Entry {
+	t.Helper()
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(e.Doc, &doc))
+	doc["applied"] = map[string]any{"generation": gen, "status": ef.StatusApplied, "refs": refs}
+	raw, err := json.Marshal(doc)
+	require.NoError(t, err)
+	out, err := ParseEntry(raw)
+	require.NoError(t, err)
+	return out
+}
+
+// TestRuntime_RefsSurviveADocumentBuiltBeforeTheAccept: the API accepts generation 1's
+// report, with the refs Apply(1) returned, and then delivers generation 2's document, which
+// it built before it accepted the report (no applied block). Apply(2) still gets the refs,
+// and the plugin keeping its state only in refs posts once.
+func TestRuntime_RefsSurviveADocumentBuiltBeforeTheAccept(t *testing.T) {
+	const target = "slack-channel:#platform-a"
+	sp := &statelessPoster{}
+	p := &fakePlugin{apply: sp.apply}
+	rep := &funcReporter{} // accepts every report at once
+	r, _ := newTestRuntime(t, p, rep)
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", target)).Status)
+	waitUntil(t, "g1 accepted", func() bool {
+		held, _ := r.Store().Get("e1")
+		return held.AppliedGeneration() == 1
+	})
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 2, "updated", "active", target)).Status)
+	waitUntil(t, "g2 applied", func() bool { return len(sp.Seen()) == 2 })
+	assert.Equal(t, []string{"1:", "2:m1"}, sp.Seen(), "Apply(2) gets the refs Apply(1) returned")
+	assert.Equal(t, 1, sp.Posts())
+
+	// Once a document from the API reflects them, the API's document is the record.
+	require.Equal(t, http.StatusAccepted, r.Accept(withAppliedDoc(t, effectDoc("e1", 3, "updated", "active", target), 2, map[string]any{"msg": "m1"})).Status)
+	waitUntil(t, "g3 applied", func() bool { return len(sp.Seen()) == 3 })
+	assert.Equal(t, "3:m1", sp.Seen()[2])
+	_, local := r.Store().WithLocal("e1", &proto.Result{})
+	assert.Nil(t, local, "the record is forgotten once reflected")
+	assert.Equal(t, 1, sp.Posts())
 }

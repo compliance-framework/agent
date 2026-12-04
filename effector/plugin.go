@@ -23,11 +23,14 @@
 // Refs and links: the applied block of an effect document carries the refs (merged key by
 // key, a null value removing the key) and the links the plugin returned for the effect from
 // Apply, Clear, Reconcile or ReportStatus, for any generation. The agent merges them into the
-// effect it holds as soon as the plugin returns them, before the API has accepted the
-// report, so the next call for the effect (a newer generation, a replay after a restart,
-// Reconcile) gets them, and it sends them with the effect's next report when that one was
-// dropped for a newer generation. Only an agent restart before the API accepted them loses
-// them: the next agent replays the API's document.
+// effect it holds as soon as the plugin returns them, and keeps them until a document from
+// the API carries a status for that generation or a newer one (one the API built after
+// accepting the report that carried them): meanwhile it merges them into every document of
+// the effect the API sends, one it built before accepting them included, and sends them with
+// each of the effect's reports. So, within one agent process, every later call for the effect
+// (a newer generation, a replay after a plugin restart, Reconcile) gets them. They are lost
+// only when the agent restarts before the API accepted them (the next agent replays the
+// API's document), or when the API refuses the report carrying them for good.
 //
 // Refs and links are untrusted: they are data round-tripped through the API, which the
 // agent can't verify, and the agent checks only the effect's target, never them. A plugin

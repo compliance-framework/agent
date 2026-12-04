@@ -172,11 +172,21 @@ type Store struct {
 	// fetch that started before the drop doesn't bring it back.
 	dropped   map[string]droppedGen
 	lastPrune time.Time
-	// local holds, per effect, the refs and links the plugin returned in this process that no
-	// report the API accepted has confirmed yet (MergeProduced): they are merged into every
-	// newer document of the effect stored meanwhile (Offer, Replace), and sent with its next
-	// report (WithLocal) until the API accepts one (Settle).
-	local map[string]*proto.Result
+	// local holds, per effect, the refs and links the plugin returned in this process
+	// (MergeProduced) until a document from the API reflects them: they are merged into every
+	// document of the effect stored meanwhile (Offer, Replace), the API's accepting the
+	// report that carried them notwithstanding, since it may have built a document before it
+	// did, and sent with each of its reports (WithLocal).
+	local map[string]*localRecord
+}
+
+// localRecord is an effect's local record: the refs and links the plugin returned, and the
+// newest generation it returned them for. A document from the API whose applied block is at
+// that generation or newer was built after the API accepted a report for it, which carried
+// them (WithLocal), so it reflects them.
+type localRecord struct {
+	res *proto.Result
+	gen int64
 }
 
 type droppedGen struct {
@@ -187,7 +197,7 @@ type droppedGen struct {
 
 // NewStore returns an empty store.
 func NewStore() *Store {
-	return &Store{entries: map[string]*Entry{}, dropped: map[string]droppedGen{}, local: map[string]*proto.Result{}}
+	return &Store{entries: map[string]*Entry{}, dropped: map[string]droppedGen{}, local: map[string]*localRecord{}}
 }
 
 func (s *Store) now() time.Time {
@@ -333,7 +343,11 @@ func (s *Store) MergeProduced(id string, gen int64, res *proto.Result) error {
 	if next != cur {
 		s.seq++
 		next.mergeSeq = s.seq
-		s.local[id] = overResult(s.local[id], &proto.Result{Refs: res.GetRefs(), Links: res.GetLinks()})
+		rec := s.local[id]
+		if rec == nil {
+			rec = &localRecord{}
+		}
+		s.local[id] = &localRecord{res: overResult(rec.res, &proto.Result{Refs: res.GetRefs(), Links: res.GetLinks()}), gen: max(rec.gen, gen)}
 	}
 	if gen == cur.Generation() {
 		if next == cur {
@@ -346,14 +360,20 @@ func (s *Store) MergeProduced(id string, gen int64, res *proto.Result) error {
 	return nil
 }
 
-// withLocalLocked returns e with the effect's local record merged in (e itself when there is
-// none). s.mu is held.
+// withLocalLocked returns e, a document from the API, with the effect's local record merged
+// in (e itself when there is none). A document whose applied block is at the record's
+// generation or newer reflects the record, which is forgotten: the API's document is the
+// record from then on. s.mu is held.
 func (s *Store) withLocalLocked(e *Entry) *Entry {
 	l := s.local[e.ID()]
 	if l == nil {
 		return e
 	}
-	next, err := e.withProduced(l)
+	if e.AppliedGeneration() >= l.gen {
+		delete(s.local, e.ID())
+		return e
+	}
+	next, err := e.withProduced(l.res)
 	if err != nil {
 		return e // ParseEntry decoded the document already: not expected
 	}
@@ -362,17 +382,22 @@ func (s *Store) withLocalLocked(e *Entry) *Entry {
 
 // WithLocal returns res with effect id's local record under its own (res's refs win key by
 // key; its links, when it has some), for a report, and the record it used, to pass to
-// Settle once the API has answered.
-func (s *Store) WithLocal(id string, res *proto.Result) (*proto.Result, *proto.Result) {
+// Settle if the API refuses the report for good.
+func (s *Store) WithLocal(id string, res *proto.Result) (*proto.Result, *localRecord) {
 	s.mu.RLock()
 	l := s.local[id]
 	s.mu.RUnlock()
-	return overResult(l, res), l
+	if l == nil {
+		return res, nil
+	}
+	return overResult(l.res, res), l
 }
 
-// Settle forgets effect id's local record once the API has accepted (or refused for good) a
-// report that carried it: l, as WithLocal returned it. A record changed since is kept.
-func (s *Store) Settle(id string, l *proto.Result) {
+// Settle forgets effect id's local record when the API refused a report that carried it for
+// good, so later reports aren't refused for it again: l, as WithLocal returned it. A record
+// changed since is kept. A report the API accepted settles nothing: the record is kept until
+// a document from the API reflects it (withLocalLocked).
+func (s *Store) Settle(id string, l *localRecord) {
 	if l == nil {
 		return
 	}
