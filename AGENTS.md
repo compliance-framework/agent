@@ -61,9 +61,16 @@ make check-proto           # proto-gen, then fail on any diff; skipped when buf 
 
 ## Layout
 
-- `main.go`: Cobra root (`agent`, `download-plugin`, `submit-evidence`).
+- `main.go`: Cobra root (`agent`, `download-plugin`, `submit-evidence`, `validate`).
 - `cmd/agent.go`: config loading (Viper, `CCF_` prefix), the scheduler, plugin and policy
   download, plugin launch, protocol v1/v2 selection, and the `_agent` label.
+- `cmd/effectors.go`: starts the effector runtime for the enabled effector plugins, applies
+  configuration changes to it and shuts it down with the agent.
+- `cmd/validate.go`: `validate --config`: the startup checks, plus each effector plugin's
+  `Describe`, `Configure` and action checks unless `--skip-plugins`.
+- `internal/effector/`: the effector runtime: the webhook listener and signature checks,
+  registration, the effects fetch and resync, per-plugin queues, the plugin supervisor and
+  launcher, status reports and metrics.
 - `internal/oci.go`: OCI download and extraction, with a cache keyed by reference. It also
   writes `.ccf-source.json` with the registry digest.
 - `runner/`: **the plugin contract**:
