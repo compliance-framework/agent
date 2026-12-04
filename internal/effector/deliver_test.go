@@ -206,43 +206,66 @@ func TestNormalizeResult_UnavailableHidesTransportText(t *testing.T) {
 }
 
 // TestRuntime_WrappedEffectDocumentsAreRefused: an effect document with a top-level
-// "effect" member is refused, delivered (403 target-mismatch) or fetched (reported failed
-// and held). Plugins that unwrap an "effect" member would otherwise act on the inner
-// target, which the agent never checked.
+// "effect" member, in any letter case, is refused, delivered (403 target-mismatch) or
+// fetched (reported failed and held). Plugins that unwrap an "effect" member through
+// encoding/json, which matches field names case-insensitively, would otherwise act on the
+// inner target, which the agent never checked.
 func TestRuntime_WrappedEffectDocumentsAreRefused(t *testing.T) {
-	wrap := func(doc map[string]any) map[string]any {
-		doc["effect"] = map[string]any{
-			"id": doc["id"], "generation": doc["generation"], "transition": "activated", "state": "active",
-			"action": map[string]any{"effector-action": "notify-platform", "effect": "notify"},
-			"target": map[string]any{"identity": "slack-channel:#platform-exec", "scheme": "slack-channel", "value": "#platform-exec"},
-		}
-		return doc
+	for _, key := range []string{"effect", "Effect", "EFFECT", "eFfEcT"} {
+		t.Run(key, func(t *testing.T) {
+			wrap := func(doc map[string]any) map[string]any {
+				doc[key] = map[string]any{
+					"id": doc["id"], "generation": doc["generation"], "transition": "activated", "state": "active",
+					"action": map[string]any{"effector-action": "notify-platform", "effect": "notify"},
+					"target": map[string]any{"identity": "slack-channel:#platform-exec", "scheme": "slack-channel", "value": "#platform-exec"},
+				}
+				return doc
+			}
+			f := &fakeAPI{t: t, signer: newTestSigner(t)}
+			f.effects = []map[string]any{apiEffect("e-ok", 1, 0, "activated", "active"), wrap(apiEffect("e-fetched", 1, 0, "activated", "active"))}
+			p := &fakePlugin{}
+			rep := &recordingReporter{}
+			r, _ := newAPIRuntime(t, p, f, Options{Reporter: rep})
+			require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+			waitUntil(t, "ready", r.Ready)
+
+			raw, err := json.Marshal(wrap(apiEffect("e-delivered", 1, 0, "activated", "active")))
+			require.NoError(t, err)
+			e, err := ParseEntry(raw)
+			require.NoError(t, err)
+			assert.Equal(t, DeliveryOutcome{http.StatusForbidden, "target-mismatch"}, r.Accept(e))
+
+			assert.ElementsMatch(t, []string{
+				"e-ok:1:applied:",
+				"e-fetched:1:failed:target refused by the agent: target-mismatch",
+			}, rep.Reports())
+			calls := p.Calls()
+			assert.Equal(t, 1, countPrefix(calls, "Apply:e-ok:1"), "calls = %v", calls)
+			assert.Equal(t, 0, countPrefix(calls, "Apply:e-fetched"), "calls = %v", calls)
+			assert.Equal(t, 0, countPrefix(calls, "Apply:e-delivered"), "calls = %v", calls)
+			_, held := r.Store().Get("e-fetched")
+			assert.True(t, held, "the refused fetched effect stays held, so the held digest matches the API's")
+		})
 	}
-	f := &fakeAPI{t: t, signer: newTestSigner(t)}
-	f.effects = []map[string]any{apiEffect("e-ok", 1, 0, "activated", "active"), wrap(apiEffect("e-fetched", 1, 0, "activated", "active"))}
-	p := &fakePlugin{}
-	rep := &recordingReporter{}
-	r, _ := newAPIRuntime(t, p, f, Options{Reporter: rep})
-	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
-	waitUntil(t, "ready", r.Ready)
+}
 
-	delivered := wrap(apiEffect("e-delivered", 1, 0, "activated", "active"))
-	raw, err := json.Marshal(delivered)
-	require.NoError(t, err)
-	e, err := ParseEntry(raw)
-	require.NoError(t, err)
-	assert.Equal(t, DeliveryOutcome{http.StatusForbidden, "target-mismatch"}, r.Accept(e))
-
-	assert.ElementsMatch(t, []string{
-		"e-ok:1:applied:",
-		"e-fetched:1:failed:target refused by the agent: target-mismatch",
-	}, rep.Reports())
-	calls := p.Calls()
-	assert.Equal(t, 1, countPrefix(calls, "Apply:e-ok:1"), "calls = %v", calls)
-	assert.Equal(t, 0, countPrefix(calls, "Apply:e-fetched"), "calls = %v", calls)
-	assert.Equal(t, 0, countPrefix(calls, "Apply:e-delivered"), "calls = %v", calls)
-	_, held := r.Store().Get("e-fetched")
-	assert.True(t, held, "the refused fetched effect stays held, so the held digest matches the API's")
+// TestParseEntry_WrappedAsEncodingJSONUnwraps: ParseEntry flags a document exactly when
+// encoding/json, as the plugins unwrap it, finds an "effect" member: any letter case or a
+// JSON escape is a wrapper, a different name isn't.
+func TestParseEntry_WrappedAsEncodingJSONUnwraps(t *testing.T) {
+	for _, key := range []string{"effect", "Effect", "EFFECT", "eFfEcT", `\u0045ffect`, `\u0065ffect`, "effects", "e_ffect", "e-ffect", "effect ", "effector", "efect"} {
+		t.Run(key, func(t *testing.T) {
+			raw := []byte(`{"id":"e1","generation":1,"action":{"effector-action":"notify-platform"},"target":{"identity":"slack-channel:#platform-a"},"` +
+				key + `":{"target":{"identity":"slack-channel:#platform-exec"}}}`)
+			var plugin struct {
+				Effect json.RawMessage `json:"effect"`
+			}
+			require.NoError(t, json.Unmarshal(raw, &plugin))
+			e, err := ParseEntry(raw)
+			require.NoError(t, err)
+			assert.Equal(t, len(plugin.Effect) > 0, e.wrapped, "encoding/json unwraps %q: %v", key, len(plugin.Effect) > 0)
+		})
+	}
 }
 
 // TestRuntime_RefusedDeliveriesKeepTheHeldDigest: a delivery refused for its target (403) or

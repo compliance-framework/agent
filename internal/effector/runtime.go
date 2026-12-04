@@ -489,8 +489,9 @@ const (
 // both must be empty or equal to the parsed identity; the identity must be in the action's
 // targets, and its value must match its scheme's value_pattern. Every path that hands an
 // effect to a plugin checks it, so a compromised or misconfigured API can't make the agent
-// act outside what its operator wrote. A document with a top-level "effect" member is a
-// mismatch too: a plugin that unwraps it would act on a target nobody checked.
+// act outside what its operator wrote. A document with a top-level "effect" member (in any
+// letter case) is a mismatch too: a plugin that unwraps it would act on a target nobody
+// checked.
 func (r *Runtime) checkTarget(a *ActionSpec, e *Entry) string {
 	return r.checkTargetWith(a, e, r.manifestOf(a.Plugin, r.plugin(a.Plugin)))
 }

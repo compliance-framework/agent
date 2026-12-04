@@ -378,7 +378,7 @@ What the agent does with them:
   `/readyz` answers 200.
 - The listener serves `POST /v1/webhook` (signed deliveries; 202 queued, 409 older generation, 410 unknown action, 403
   target refused: outside the action's allowlist, not matching its scheme's value pattern, or an effect document with
-  a top-level `effect` member, 401 bad signature or timestamp, 503 while starting without keys, before the plugin
+  a top-level `effect` member in any letter case, 401 bad signature or timestamp, 503 while starting without keys, before the plugin
   has started, while it restarts after a crash or a failed ping, or while shutting down), `GET /healthz`,
   `GET /readyz` and `GET /metrics` (Prometheus, `ccf_effector_*`). During a configuration-change restart a delivery
   is answered 202 and queued: its target is checked against the plugin's previous manifest, and again against the

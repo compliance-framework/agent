@@ -3,6 +3,7 @@ package effector
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 )
@@ -25,9 +26,9 @@ type Entry struct {
 	// mergeSeq is the store sequence when a report the API accepted was last merged into it
 	// (Store.MergeApplied), to keep it over a full fetch that read the effect before.
 	mergeSeq uint64
-	// wrapped is set when Doc has a top-level "effect" member. Plugins written to unwrap a
-	// whole delivery body would read the target from it, not the one the agent checked, so
-	// checkTarget refuses such a document.
+	// wrapped is set when Doc has a top-level "effect" member, in any letter case. Plugins
+	// written to unwrap a whole delivery body would read the target from it, not the one the
+	// agent checked, so checkTarget refuses such a document.
 	wrapped bool
 }
 
@@ -92,7 +93,15 @@ func ParseEntry(doc json.RawMessage) (*Entry, error) {
 	if err := json.Unmarshal(doc, &top); err != nil {
 		return nil, fmt.Errorf("decode effect: %w", err)
 	}
-	_, wrapped := top["effect"]
+	wrapped := false
+	for k := range top {
+		// encoding/json, which plugins unwrap with, matches a field name to a key under
+		// Unicode case folding ("Effect" fills an `json:"effect"` field): so does this.
+		if strings.EqualFold(k, "effect") {
+			wrapped = true
+			break
+		}
+	}
 	return &Entry{Effect: e, Doc: append(json.RawMessage(nil), doc...), wrapped: wrapped}, nil
 }
 

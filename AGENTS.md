@@ -135,7 +135,8 @@ change here must keep working with them.
 - `EffectRequest.effect_document` is always the effect object itself, never a delivery
   body wrapping it. Plugins must read the target from it as given, without unwrapping an
   `"effect"` member: the agent checks that target, and refuses (403 `target-mismatch`, or
-  held but never applied when fetched) a document with a top-level `"effect"` member.
+  held but never applied when fetched) a document with a top-level `"effect"` member in any
+  letter case (encoding/json matches `"Effect"` to an `effect` field).
 - When adding an agent-owned prop, add it to the list under "Domain rules" below too.
 
 ## Change together
