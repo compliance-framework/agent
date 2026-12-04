@@ -342,8 +342,10 @@ Rules, checked at startup (and on every overlay):
 - An enabled effector plugin needs `daemon: true` and the `effector` block. A disabled one needs neither.
 - Target patterns follow the grammar in `pkg/effector/targets` of the API module; durations are Go durations.
 - At startup the agent starts each effector plugin, calls `Describe`, `Configure` and, for each action, checks that the
-  plugin declares the action's `effect`, the schemes of its target patterns and its `rule_kinds`, then calls
-  `ValidateAction`. Any failure at startup stops the agent (exit 1). On a reload or an overlay the new configuration
+  plugin declares the action's `effect`, the schemes of its target patterns and its `rule_kinds`, and that what the
+  registration sends passes the API's checks (at least one known rule kind, an on-clear of `revert`, `resolve` or
+  `none`, valid scheme names and value patterns), then calls `ValidateAction`. Any failure at startup stops the agent
+  (exit 1). On a reload or an overlay the new configuration
   fails to start: the agent falls back to the previous one and reports the failure.
 - Action params (the API's `docs/effectors/action-parameters.md`): every capability's `params_schema` must stay inside
   the supported JSON Schema subset, or the plugin is refused. `params.defaults` must validate against the action's

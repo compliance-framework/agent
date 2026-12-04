@@ -152,6 +152,53 @@ func TestInitPlugin_RefusesNUL(t *testing.T) {
 	}
 }
 
+// TestInitPlugin_RefusesWhatRegistrationRefuses: a manifest the API's registration validation
+// answers 422 for is refused when the plugin starts (startup, validate), instead of the
+// registration being retried forever: no rule kinds, an unknown rule kind, a default
+// on-clear outside revert/resolve/none, an invalid scheme name and a value_pattern that
+// doesn't compile. An action narrowing to known rule kinds registers only those.
+func TestInitPlugin_RefusesWhatRegistrationRefuses(t *testing.T) {
+	cases := []struct {
+		name     string
+		manifest func(c *proto.Capability)
+		action   func(a *ActionSpec)
+		wantErr  string // "": valid
+	}{
+		{name: "no rule kinds", manifest: func(c *proto.Capability) { c.RuleKinds = nil },
+			wantErr: `action notify-platform: effect "notify" declares no rule kinds`},
+		{name: "unknown rule kind", manifest: func(c *proto.Capability) { c.RuleKinds = []string{"state", "sometimes"} },
+			wantErr: `action notify-platform: unknown rule kind "sometimes"`},
+		{name: "narrowed to known rule kinds", manifest: func(c *proto.Capability) { c.RuleKinds = []string{"state", "sometimes"} },
+			action: func(a *ActionSpec) { a.RuleKinds = []string{"state"} }},
+		{name: "default on-clear", manifest: func(c *proto.Capability) { c.DefaultOnClear = "archive" },
+			wantErr: `action notify-platform: on-clear "archive" must be one of revert, resolve, none`},
+		{name: "scheme name", manifest: func(c *proto.Capability) {
+			c.TargetSchemes = append(c.TargetSchemes, &proto.TargetScheme{Name: "Slack User"})
+		}, wantErr: `action notify-platform: target-schemes[1].name: invalid scheme "Slack User"`},
+		{name: "value pattern", manifest: func(c *proto.Capability) { c.TargetSchemes[0].ValuePattern = "^#[a-z" },
+			wantErr: "action notify-platform: target-schemes[0].value-pattern: "},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &fakePlugin{manifest: func(m *proto.Manifest) { tc.manifest(m.Capabilities[0]) }}
+			cfg := testConfig(t)
+			if tc.action != nil {
+				tc.action(cfg.Plugins["slack"].Actions["notify-platform"])
+			}
+			_, err := initPlugin(context.Background(), p, cfg.Plugins["slack"], nil)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			assert.ErrorContains(t, err, tc.wantErr)
+			_, err = Validate(t.Context(), cfg, &fakeLauncher{plugin: p}, nil)
+			assert.ErrorContains(t, err, tc.wantErr, "validate refuses it")
+			r := New(Options{Launcher: &fakeLauncher{plugin: p}, SkipListenerForTests: true, DisableReconcileTimers: true})
+			assert.ErrorContains(t, r.Apply(t.Context(), cfg), tc.wantErr, "startup refuses it")
+		})
+	}
+}
+
 // TestRuntime_ConfigChangeWithNULIsRefused: a configuration change (a reload) whose params
 // defaults hold a NUL is refused, and the plugin keeps its previous actions.
 func TestRuntime_ConfigChangeWithNULIsRefused(t *testing.T) {

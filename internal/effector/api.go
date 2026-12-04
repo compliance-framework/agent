@@ -7,11 +7,13 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/pkg/agentconfig"
+	"github.com/compliance-framework/api/pkg/effector/targets"
 	"github.com/compliance-framework/api/sdk"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/google/uuid"
@@ -168,6 +170,39 @@ func registrationAction(a *ActionSpec, c *proto.Capability) sdktypes.EffectorAct
 		out.Observations = append(out.Observations, sdktypes.EffectorObservationType{Type: o.GetType(), Kind: o.GetKind()})
 	}
 	return out
+}
+
+// checkRegistrationAction refuses what the API's registration validation answers 422 for in
+// action a's registration, with the API's own validators: no rule kind or an unknown one, an
+// on-clear outside revert, resolve and none, an invalid target scheme name, or a
+// value_pattern that doesn't compile. The agent would otherwise retry the registration
+// forever and never be ready.
+func checkRegistrationAction(a *ActionSpec, c *proto.Capability) []error {
+	ra := registrationAction(a, c)
+	var errs []error
+	if len(ra.RuleKinds) == 0 {
+		errs = append(errs, fmt.Errorf("action %s: effect %q declares no rule kinds", a.Name, a.Effect))
+	}
+	for _, k := range ra.RuleKinds {
+		if !slices.Contains(agentconfig.RuleKinds, k) {
+			errs = append(errs, fmt.Errorf("action %s: unknown rule kind %q (one of %s)", a.Name, k, strings.Join(agentconfig.RuleKinds, ", ")))
+		}
+	}
+	if !slices.Contains(agentconfig.OnClearValues, ra.OnClear) {
+		errs = append(errs, fmt.Errorf("action %s: on-clear %q must be one of %s", a.Name, ra.OnClear, strings.Join(agentconfig.OnClearValues, ", ")))
+	}
+	for i, ts := range ra.TargetSchemes {
+		if !targets.ValidScheme(ts.Name) {
+			errs = append(errs, fmt.Errorf("action %s: target-schemes[%d].name: invalid scheme %q", a.Name, i, ts.Name))
+		}
+		if ts.ValuePattern == "" {
+			continue
+		}
+		if _, err := targets.CompileValuePattern(ts.ValuePattern); err != nil {
+			errs = append(errs, fmt.Errorf("action %s: target-schemes[%d].value-pattern: %w", a.Name, i, err))
+		}
+	}
+	return errs
 }
 
 func nonNil(s []string) []string {
