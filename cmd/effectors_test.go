@@ -298,11 +298,13 @@ func TestApplyEffectors_CollectorOnlyStartsNothing(t *testing.T) {
 
 // effectorDaemon is runDaemon with a ready effector runtime, a fake signal and a collector
 // run that blocks until the test ends, so the cron wait at shutdown lasts
-// daemonCronStopTimeout (2s here).
+// daemonCronStopTimeout (2s here). The effector plugin's calls take 3s, longer than that
+// wait, and write marker when they finish.
 type effectorDaemon struct {
 	ar     *AgentRunner
 	api    *effectorAPI
 	addr   string
+	marker string
 	sigs   chan<- os.Signal
 	exited chan int
 	done   chan error
@@ -316,7 +318,8 @@ func startEffectorDaemon(t *testing.T) *effectorDaemon {
 	t.Cleanup(func() { daemonCronStopTimeout = oldStop })
 
 	api := newEffectorAPI(t)
-	ar := startEffectorAgent(t, effectorAgentConfig(t, api, buildFakeEffector(t), nil))
+	marker := filepath.Join(t.TempDir(), "applied")
+	ar := startEffectorAgent(t, effectorAgentConfig(t, api, buildFakeEffector(t), map[string]string{"apply_delay": "3s", "apply_marker": marker}))
 	schedule := "@every 1s"
 	ar.getConfig().Plugins["slow"] = &agentPlugin{Source: "/tmp/slow", Schedule: &schedule}
 	started := make(chan struct{}, 1)
@@ -332,7 +335,7 @@ func startEffectorDaemon(t *testing.T) *effectorDaemon {
 	}
 	sigCh := make(chan chan<- os.Signal, 1)
 	ar.notifySignals = func(c chan<- os.Signal) { sigCh <- c }
-	d := &effectorDaemon{ar: ar, api: api, addr: ar.effectorRuntime().ListenAddr(), exited: make(chan int, 1), done: make(chan error, 1)}
+	d := &effectorDaemon{ar: ar, api: api, addr: ar.effectorRuntime().ListenAddr(), marker: marker, exited: make(chan int, 1), done: make(chan error, 1)}
 	ar.exitFunc = func(code int) { d.exited <- code }
 	ctx, cancel := context.WithCancel(context.Background())
 	d.cancel = cancel
@@ -347,11 +350,19 @@ func startEffectorDaemon(t *testing.T) *effectorDaemon {
 	if code := readyz(t, d.addr); code != http.StatusOK {
 		t.Fatalf("/readyz = %d before the signal, want 200", code)
 	}
+	if code, reason := api.deliver(t, d.addr, notifyEffect("e1")); code != http.StatusAccepted {
+		t.Fatalf("delivery = %d %s, want 202", code, reason)
+	}
+	waitFor(t, "the effector call to start", func() bool {
+		_, err := os.Stat(marker + ".started")
+		return err == nil
+	})
 	return d
 }
 
 // assertStopsAcceptingThenExits: right after the signal, while the crons are still stopping,
-// /readyz fails and a delivery gets 503; then the agent exits with the runtime stopped.
+// /readyz fails and a delivery gets 503; the agent exits only once the effector runtime has
+// stopped, after its in-flight call finished.
 func (d *effectorDaemon) assertStopsAcceptingThenExits(t *testing.T) {
 	t.Helper()
 	deadline := time.Now().Add(time.Second)
@@ -361,7 +372,7 @@ func (d *effectorDaemon) assertStopsAcceptingThenExits(t *testing.T) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if code, reason := d.api.deliver(t, d.addr, notifyEffect("e1")); code != http.StatusServiceUnavailable || reason != "shutting-down" {
+	if code, reason := d.api.deliver(t, d.addr, notifyEffect("e2")); code != http.StatusServiceUnavailable || reason != "shutting-down" {
 		t.Fatalf("delivery after the signal = %d %s, want 503 shutting-down", code, reason)
 	}
 	select {
@@ -377,9 +388,14 @@ func (d *effectorDaemon) assertStopsAcceptingThenExits(t *testing.T) {
 	case <-time.After(10 * time.Second):
 		t.Fatal("the agent didn't exit")
 	}
-	<-d.done
 	if d.ar.effectorRuntime().Running() {
-		t.Fatal("the effector runtime is still running after the exit")
+		t.Fatal("the agent exited before the effector runtime stopped")
+	}
+	if _, err := os.Stat(d.marker); err != nil {
+		t.Fatal("the agent exited before the in-flight effector call finished")
+	}
+	if err := <-d.done; err != nil {
+		t.Fatalf("runDaemon: %v", err)
 	}
 }
 
@@ -402,4 +418,32 @@ func TestRunDaemon_SignalDuringReloadDrainStopsEffectors(t *testing.T) {
 	}
 	d.sigs <- syscall.SIGTERM
 	d.assertStopsAcceptingThenExits(t)
+}
+
+// TestRun_StartsTheEffectorRuntime: Run starts the effector runtime of a daemon
+// configuration with an effector plugin, and a reload (Run's context cancelled) leaves it
+// running for the next configuration.
+func TestRun_StartsTheEffectorRuntime(t *testing.T) {
+	api := newEffectorAPI(t)
+	config := effectorAgentConfig(t, api, buildFakeEffector(t), nil)
+	ar := NewAgentRunner(WithInstanceID(uuid.New()))
+	ar.UpdateConfig(config)
+	t.Cleanup(ar.shutdownEffectors)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	done := make(chan error, 1)
+	go func() { done <- ar.Run(ctx) }()
+	waitEffectorsReady(t, ar)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run didn't return after its context was cancelled")
+	}
+	if !ar.effectorRuntime().Ready() {
+		t.Fatal("a reload stopped the effector runtime")
+	}
 }
