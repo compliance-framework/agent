@@ -93,9 +93,16 @@ func excluding(t *testing.T, extra ...string) *Config {
 
 func newRegistrationRuntime(t *testing.T, api *registrationAPI) *Runtime {
 	t.Helper()
+	return newRegistrationRuntimeWith(t, api, &fakePlugin{}, 5*time.Millisecond, 20*time.Millisecond)
+}
+
+// newRegistrationRuntimeWith starts a runtime over p whose failed registrations are retried
+// after base, doubling up to max.
+func newRegistrationRuntimeWith(t *testing.T, api *registrationAPI, p *fakePlugin, base, max time.Duration) *Runtime {
+	t.Helper()
 	r := New(Options{
-		Launcher: &fakeLauncher{plugin: &fakePlugin{}}, API: func() API { return api }, InstanceID: uuid.New(),
-		BootstrapRetryBase: 5 * time.Millisecond, BootstrapRetryMax: 20 * time.Millisecond,
+		Launcher: &fakeLauncher{plugin: p}, API: func() API { return api }, InstanceID: uuid.New(),
+		BootstrapRetryBase: base, BootstrapRetryMax: max,
 		SkipListenerForTests: true, DisableReconcileTimers: true,
 	})
 	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
@@ -171,4 +178,46 @@ func TestRuntime_NoRegistrationWhilePluginChanges(t *testing.T) {
 	assert.Equal(t, before, calls(), "no registration while the plugin changes")
 	rt.changing.Store(false)
 	waitUntil(t, "registered after the change", func() bool { return calls() == before+1 })
+}
+
+func (a *registrationAPI) Calls() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.calls
+}
+
+// TestRuntime_NewerConfigEndsTheRegistrationBackoff: a configuration change while the worker
+// waits to retry a failed registration is sent at once, not after the backoff (an hour here).
+func TestRuntime_NewerConfigEndsTheRegistrationBackoff(t *testing.T) {
+	api := &registrationAPI{}
+	r := newRegistrationRuntimeWith(t, api, &fakePlugin{}, time.Hour, time.Hour)
+	api.set(func(a *registrationAPI) { a.fail = errors.New("API 503") })
+	before := api.Calls()
+	require.NoError(t, r.Apply(t.Context(), excluding(t, "slack-channel:#platform-b")))
+	waitUntil(t, "the failed registration", func() bool { return api.Calls() > before })
+
+	api.set(func(a *registrationAPI) { a.fail = nil })
+	cfg := excluding(t, "slack-channel:#platform-c")
+	require.NoError(t, r.Apply(t.Context(), cfg))
+	waitUntil(t, "the newer configuration registered during the backoff", func() bool {
+		return slices.Equal(api.last(), cfg.Plugins["slack"].Actions["notify-platform"].Exclude)
+	})
+}
+
+// TestRuntime_ChangeRegisteredAfterFailuresIsReconciled: a configuration change whose
+// registration fails at first still reconciles its plugin once a registration succeeds.
+func TestRuntime_ChangeRegisteredAfterFailuresIsReconciled(t *testing.T) {
+	api := &registrationAPI{}
+	p := &fakePlugin{}
+	r := newRegistrationRuntimeWith(t, api, p, 5*time.Millisecond, 20*time.Millisecond)
+	reconciles := func() int { return countPrefix(p.Calls(), "Reconcile") }
+	reconciled := reconciles()
+	api.set(func(a *registrationAPI) { a.fail = errors.New("API 503") })
+	before := api.Calls()
+	require.NoError(t, r.Apply(t.Context(), excluding(t, "slack-channel:#platform-b")))
+	waitUntil(t, "two failed registrations", func() bool { return api.Calls() >= before+2 })
+	assert.Equal(t, reconciled, reconciles(), "not reconciled before the change is registered")
+
+	api.set(func(a *registrationAPI) { a.fail = nil })
+	waitUntil(t, "the changed plugin reconciled", func() bool { return reconciles() > reconciled })
 }
