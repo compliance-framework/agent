@@ -67,4 +67,21 @@ func TestReceiver_RenewedCertificateIsServed(t *testing.T) {
 	// Fixed by the next write: picked up.
 	writeSelfSigned(t, dir, "fixed")
 	assert.Equal(t, "fixed", servedCN(t, addr))
+
+	// A renewal the agent can't read yet, then a permission fix that changes neither the
+	// files' modification time nor their size: picked up by the retry.
+	if os.Geteuid() == 0 {
+		t.Log("skipping the permission case: root reads unreadable files")
+		return
+	}
+	keyFile := filepath.Join(dir, "tls.key")
+	writeSelfSigned(t, dir, "unreadable")
+	require.NoError(t, os.Chmod(keyFile, 0o000))
+	assert.Equal(t, "fixed", servedCN(t, addr), "the last good pair is kept while the key can't be read")
+	require.NoError(t, os.Chmod(keyFile, 0o600))
+	deadline := time.Now().Add(5 * time.Second)
+	for servedCN(t, addr) != "unreadable" {
+		require.True(t, time.Now().Before(deadline), "the pair fixed by chmod is not served")
+		time.Sleep(50 * time.Millisecond)
+	}
 }

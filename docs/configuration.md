@@ -394,7 +394,8 @@ What the agent does with them:
   registers again; plugins that didn't change aren't touched, and the listener keeps running. Changes to
   `effector.listen` or `effector.tls` in the file take effect after a restart. A certificate renewed in place (new
   contents at the same `tls.cert` and `tls.key` paths) is served from the next connection without one; while the
-  new pair doesn't load, the previous one is kept.
+  new pair doesn't load, the previous one is kept, and the load is tried again at the next change or every second (a
+  permission fix changes neither the files' time nor size).
 
 Not in phase 1: provider webhooks (`/ext/{plugin}/…`, `HandleExternal`), published targets (`ListTargets`,
 `publish_targets`), observations and context (`EffectorHelper.Observe` and `GetContext` answer `Unimplemented`), and
