@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
@@ -45,7 +46,14 @@ type GoPluginLauncher struct {
 	// a start that hangs. The agent passes one that strips its own API credentials from the
 	// environment.
 	Command func(ctx context.Context, path string) *exec.Cmd
+	// KillTimeout bounds Kill (0: DefaultKillTimeout): the process is killed when go-plugin's
+	// graceful shutdown hasn't ended by then.
+	KillTimeout time.Duration
 }
+
+// DefaultKillTimeout is how long Kill lets go-plugin shut a plugin down gracefully (it
+// waits up to 2s for the process to exit) before killing the process.
+const DefaultKillTimeout = 3 * time.Second
 
 // Launch starts spec's binary and dispenses the effector service. ctx bounds the start
 // only: when it is done before the handshake, the process is killed and Launch returns at
@@ -93,19 +101,29 @@ func (l GoPluginLauncher) Launch(ctx context.Context, spec *PluginSpec, logger h
 	if !ok {
 		return fail(fmt.Errorf("dispensed %T, not an effector plugin", raw))
 	}
-	return p, goPluginProcess{client: client, rpc: rpc, kill: kill}, nil
+	killTimeout := l.KillTimeout
+	if killTimeout <= 0 {
+		killTimeout = DefaultKillTimeout
+	}
+	return p, goPluginProcess{client: client, rpc: rpc, kill: kill, killTimeout: killTimeout}, nil
 }
 
 type goPluginProcess struct {
-	client *plugin.Client
-	rpc    plugin.ClientProtocol
-	kill   context.CancelFunc // cancels the command's context
+	client      *plugin.Client
+	rpc         plugin.ClientProtocol
+	kill        context.CancelFunc // cancels the command's context
+	killTimeout time.Duration
 }
 
 func (p goPluginProcess) Exited() bool { return p.client.Exited() }
 func (p goPluginProcess) Ping() error  { return p.rpc.Ping() }
 
+// Kill stops the process: gracefully through go-plugin, killed after killTimeout. go-plugin
+// first sends the plugin a Shutdown RPC with no deadline, which a frozen process never
+// answers; killing the process ends it.
 func (p goPluginProcess) Kill() {
+	t := time.AfterFunc(p.killTimeout, p.kill)
+	defer t.Stop()
 	p.client.Kill()
 	p.kill()
 }

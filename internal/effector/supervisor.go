@@ -274,11 +274,12 @@ func (s *Supervisor) watch(sp *supervised) {
 		sp.logger.Warn("Effector plugin is down; restarting")
 		sp.mu.Lock()
 		sp.ready = false
-		if sp.proc != nil {
-			sp.proc.Kill()
-		}
+		old := sp.proc
 		sp.client, sp.proc = nil, nil
 		sp.mu.Unlock()
+		if old != nil {
+			old.Kill() // without sp.mu: killing a frozen process takes the launcher's kill timeout
+		}
 		if !s.restart(sp) {
 			return
 		}
@@ -454,11 +455,12 @@ func (s *Supervisor) Stop(name string) {
 	<-sp.done
 	sp.mu.Lock()
 	sp.ready = false
-	if sp.proc != nil {
-		sp.proc.Kill()
-	}
+	proc := sp.proc
 	sp.client, sp.proc = nil, nil
 	sp.mu.Unlock()
+	if proc != nil {
+		proc.Kill()
+	}
 }
 
 // Names returns the supervised plugins.
