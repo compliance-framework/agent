@@ -29,9 +29,11 @@ const (
 	// 64 MiB: buffers replaced or refused are garbage until the next GC.
 	DefaultBodyBudget = 48 << 20
 	// DefaultMaxConnections bounds the listener's open connections. At the cap, the
-	// connection that has been waiting longest for a request (idle, or new and still in its
-	// handshake or headers) is closed to make room; when every connection has a request in
-	// a handler, new connections wait in the kernel's accept queue until one closes.
+	// connection that has gone longest without a verified delivery in progress is closed to
+	// make room: idle, new and still in its handshake or headers, or with a request whose
+	// delivery isn't verified (a body still arriving, a refused delivery, a health check).
+	// Only while every connection is handing a verified delivery to the agent do new
+	// connections wait in the kernel's accept queue, until one ends.
 	DefaultMaxConnections = 256
 	// BodyGrace and MinBodyRate bound how long a delivery body may take: it must arrive
 	// within BodyGrace plus its received size at MinBodyRate, so a sender that stalls is cut
@@ -162,7 +164,8 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 	// Everything that can be checked without the body is, before reading it: a request
 	// without well-formed, fresh webhook headers is refused unread. One that only looks
 	// signed can't be told apart before its body is read: the body is read only as fast as
-	// it arrives (BodyGrace plus MinBodyRate), and the budget is charged for what it sent.
+	// it arrives (BodyGrace plus MinBodyRate), the budget is charged for what it sent, and
+	// at the connection cap its connection may be closed to make room until it is verified.
 	id := r.Header.Get(HeaderWebhookID)
 	check, err := rc.Verifier.Precheck(id, r.Header.Get(HeaderWebhookTimestamp), r.Header.Get(HeaderWebhookSignature))
 	if err != nil {
@@ -208,6 +211,7 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 		rc.rejectUnverified(w, err)
 		return
 	}
+	holdConn(r) // a verified delivery: its connection is no longer closed to make room
 	body := signed[len(check.Prefix):]
 	var msg webhookBody
 	if err := json.Unmarshal(body, &msg); err != nil {
@@ -304,55 +308,82 @@ func readSigned(body io.Reader, prefix string, length int64, charge func(int) bo
 }
 
 // limitListener accepts at most n connections at once, as
-// golang.org/x/net/netutil.LimitListener. At the cap it closes the connection that has been
-// waiting longest for a request (idle between requests, or new and still in its TLS
-// handshake or headers: http.Server's StateIdle and StateNew, reported to connState), so
-// connections that send nothing can't hold the cap. Only when every connection has a
-// request in a handler does a new connection wait, until one closes or becomes idle (the
-// next ones wait in the kernel's accept queue, holding no descriptor in the agent).
+// golang.org/x/net/netutil.LimitListener. At the cap it closes the connection that has gone
+// longest without a verified delivery in progress, so connections that send nothing, or
+// send requests that carry no verified delivery, can't hold the cap: every connection can
+// be closed (from http.Server's StateNew, StateActive and StateIdle, reported to connState,
+// with the time of the last change) except one whose request's delivery has been verified
+// (hold), until that request ends. Only when every connection is held does a new connection
+// wait, until one closes or ends its request (the next ones wait in the kernel's accept
+// queue, holding no descriptor in the agent).
 type limitListener struct {
 	net.Listener
 	sem       chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
 
-	mu      sync.Mutex
-	waiting map[net.Conn]time.Time // connections without a request in progress, and since when
-	wake    chan struct{}          // a connection started waiting
+	mu        sync.Mutex
+	evictable map[net.Conn]time.Time // connections without a verified delivery in progress, and since when
+	wake      chan struct{}          // a connection became evictable
 }
 
 func newLimitListener(l net.Listener, n int) *limitListener {
 	return &limitListener{Listener: l, sem: make(chan struct{}, n), done: make(chan struct{}),
-		waiting: map[net.Conn]time.Time{}, wake: make(chan struct{}, 1)}
+		evictable: map[net.Conn]time.Time{}, wake: make(chan struct{}, 1)}
 }
 
-// connState is http.Server.ConnState: it tracks the connections waiting for a request.
+// connState is http.Server.ConnState: a connection is evictable from each change of state
+// (a new request, or the end of one, included) until it is held or closed.
 func (l *limitListener) connState(c net.Conn, state http.ConnState) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	switch state {
-	case http.StateNew, http.StateIdle:
-		l.waiting[c] = time.Now()
+	case http.StateNew, http.StateActive, http.StateIdle:
+		l.evictable[c] = time.Now()
 		select {
 		case l.wake <- struct{}{}:
 		default:
 		}
-	default: // active, hijacked or closed
-		delete(l.waiting, c)
+	default: // hijacked or closed
+		delete(l.evictable, c)
 	}
 }
 
-// evict closes the connection that has been waiting longest for a request, if any.
+// hold keeps c, whose request carries a verified delivery, from being evicted until the
+// request ends (its next change of state).
+func (l *limitListener) hold(c net.Conn) {
+	l.mu.Lock()
+	delete(l.evictable, c)
+	l.mu.Unlock()
+}
+
+// connKey is the request context key of the request's connection (http.Server.ConnContext).
+type connKey struct{}
+
+type connRef struct {
+	l *limitListener
+	c net.Conn
+}
+
+// holdConn keeps r's connection from being closed to make room until r ends: r's delivery
+// is verified. A no-op without the listener (tests serving Handler directly).
+func holdConn(r *http.Request) {
+	if ref, ok := r.Context().Value(connKey{}).(connRef); ok {
+		ref.l.hold(ref.c)
+	}
+}
+
+// evict closes the evictable connection that has been evictable longest, if any.
 func (l *limitListener) evict() bool {
 	l.mu.Lock()
 	var oldest net.Conn
 	var since time.Time
-	for c, t := range l.waiting {
+	for c, t := range l.evictable {
 		if oldest == nil || t.Before(since) {
 			oldest, since = c, t
 		}
 	}
-	delete(l.waiting, oldest)
+	delete(l.evictable, oldest)
 	l.mu.Unlock()
 	if oldest == nil {
 		return false
@@ -364,9 +395,9 @@ func (l *limitListener) evict() bool {
 	return true
 }
 
-// Accept takes the next connection, then a slot for it: at the cap it closes the
-// connection waiting longest for a request, or, when none is, holds the new connection (one
-// descriptor past the cap) until a slot frees or a connection starts waiting.
+// Accept takes the next connection, then a slot for it: at the cap it closes the evictable
+// connection that has been evictable longest, or, when none is, keeps the new connection
+// (one descriptor past the cap) until a slot frees or a connection becomes evictable.
 func (l *limitListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
@@ -443,7 +474,10 @@ func (rc *Receiver) Start(cfg *Config) error {
 	// only a signed body is acted on (see webhook and limitListener for the body and
 	// connection limits).
 	rc.srv = &http.Server{Handler: rc.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute,
-		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: MaxHeaderBytes, ConnState: limited.connState}
+		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: MaxHeaderBytes, ConnState: limited.connState,
+		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
+			return context.WithValue(ctx, connKey{}, connRef{l: limited, c: c})
+		}}
 	rc.done = make(chan struct{})
 	go func() {
 		defer close(rc.done)

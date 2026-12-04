@@ -426,9 +426,11 @@ What the agent does with them:
   arrives; at most 48 MiB of buffers are allocated at once (a request's replaced buffers count until it ends), so a
   sender holds at most about four times what it has sent. A delivery that doesn't fit is answered 503 with
   `Retry-After: 1`, and the API retries it.
-- The listener keeps at most 256 connections open. At the cap it closes the connection that has waited longest for a
-  request: idle between requests, or new and still in its TLS handshake or headers (which must arrive within 10s).
-  Only when all 256 have a request in progress do new connections wait in the kernel's accept queue until one ends.
+- The listener keeps at most 256 connections open. At the cap it closes the connection that has gone longest without a
+  verified delivery in progress: idle between requests, new and still in its TLS handshake or headers (which must
+  arrive within 10s), or with a request whose delivery isn't verified (a body still arriving, a refused delivery, a
+  health check). Only while all 256 are handing a verified delivery to the agent do new connections wait in the
+  kernel's accept queue, until one ends.
 - On SIGINT/SIGTERM, deliveries get 503 and `/readyz` fails at once. In-flight calls and a `Reconcile` in flight
   finish (up to `apply_timeout`, as before a configuration-change restart) and their status reports are sent (up to
   10s), all within 30s, while the collector runs stop; then the plugins and the listener stop.

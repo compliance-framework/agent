@@ -90,9 +90,15 @@ type fakeDeliveries struct {
 	outcomes map[string]DeliveryOutcome
 	accepted []string // "id:generation"
 	ready    atomic.Bool
+	block    chan struct{} // when set, Accept waits until it is closed
+	entered  atomic.Int32  // Accept calls started
 }
 
 func (d *fakeDeliveries) Accept(e *Entry) DeliveryOutcome {
+	d.entered.Add(1)
+	if d.block != nil {
+		<-d.block
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if out, ok := d.outcomes[e.ID()]; ok {
@@ -430,10 +436,11 @@ func TestReceiver_RefusesUnsignedRequestsUnread(t *testing.T) {
 	})
 }
 
-// TestReceiver_ConnectionsAtTheCap: at the connection cap, a connection waiting for a
-// request (new, or idle after one) is closed to make room, so a new request is served.
-// Connections with a request in a handler aren't: a new connection waits until one ends,
-// and a body that stalls ends its request after the body grace.
+// TestReceiver_ConnectionsAtTheCap: at the connection cap, a connection without a verified
+// delivery in progress is closed to make room, the one that has gone longest without one
+// first: new or idle after a request, or with a request whose body is still arriving. Only
+// connections handing a verified delivery to the agent keep their slot: a new connection
+// waits until one ends.
 func TestReceiver_ConnectionsAtTheCap(t *testing.T) {
 	get := func(t *testing.T, addr string, timeout time.Duration) error {
 		client := &http.Client{Timeout: timeout, Transport: &http.Transport{DisableKeepAlives: true}}
@@ -466,27 +473,123 @@ func TestReceiver_ConnectionsAtTheCap(t *testing.T) {
 		_, err = silent.Read(make([]byte, 1))
 		assert.ErrorIs(t, err, io.EOF, "the connection waiting longest was closed")
 	})
-	t.Run("requests in a handler aren't closed", func(t *testing.T) {
+	t.Run("requests without a verified delivery make room", func(t *testing.T) {
 		s := newTestSigner(t)
 		v := &Verifier{}
 		require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
-		rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: v, maxConns: 2, bodyGrace: 2 * time.Second}
+		rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: v, maxConns: 2}
 		require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
 		t.Cleanup(func() { rc.Shutdown(t.Context()) })
 		addr := rc.Addr().String()
-		started := time.Now()
+		var stalled []net.Conn
 		for i := range 2 { // past the header checks, then the body stalls
 			c, err := net.Dial("tcp", addr)
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = c.Close() })
+			stalled = append(stalled, c)
 			_, err = io.WriteString(c, forgedHead(i, "Content-Length: 1000\r\n")+"x")
 			require.NoError(t, err)
+			time.Sleep(50 * time.Millisecond)
 		}
-		time.Sleep(200 * time.Millisecond)
-		assert.Error(t, get(t, addr, 500*time.Millisecond), "a connection was closed mid-request")
-		assert.NoError(t, get(t, addr, 5*time.Second), "served once a stalled body ran out of time")
-		assert.Less(t, time.Since(started), 4*time.Second)
+		time.Sleep(100 * time.Millisecond)
+		started := time.Now()
+		assert.NoError(t, get(t, addr, 2*time.Second), "a new connection at the cap")
+		assert.Less(t, time.Since(started), time.Second)
+		_ = stalled[0].SetReadDeadline(time.Now().Add(time.Second))
+		_, err := io.ReadAll(stalled[0])
+		assert.NoError(t, err, "the oldest stalled request was closed")
 	})
+	t.Run("verified deliveries in a handler keep their slot", func(t *testing.T) {
+		s := newTestSigner(t)
+		v := &Verifier{}
+		require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+		d := &fakeDeliveries{block: make(chan struct{})}
+		rc := &Receiver{Deliveries: d, Verifier: v, maxConns: 2}
+		require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+		t.Cleanup(func() { rc.Shutdown(t.Context()) })
+		addr := rc.Addr().String()
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a").Doc, &doc))
+		codes := make(chan int, 2)
+		for i := range 2 {
+			req := s.request(t, "http://"+addr, fmt.Sprintf("d%d", i), time.Now().Unix(), map[string]any{"type": "effect.apply", "effect": doc})
+			go func() {
+				resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+				if err != nil {
+					codes <- 0
+					return
+				}
+				_ = resp.Body.Close()
+				codes <- resp.StatusCode
+			}()
+		}
+		waitUntil(t, "both deliveries in Accept", func() bool { return d.entered.Load() == 2 })
+		assert.Error(t, get(t, addr, 500*time.Millisecond), "a verified delivery's connection was closed")
+		close(d.block)
+		assert.Equal(t, http.StatusAccepted, <-codes)
+		assert.Equal(t, http.StatusAccepted, <-codes)
+		assert.NoError(t, get(t, addr, 2*time.Second), "served once they ended")
+	})
+}
+
+// TestReceiver_RequestsWithoutAVerifiedDeliveryDontHoldTheCap: DefaultMaxConnections
+// connections, each with a request in progress that dribbles its body but carries no
+// verified delivery (an unsigned delivery, answered 401 unread while the server reads the
+// rest of its body; one that only looks signed; a health check with a body), cost the sender
+// a few KB. A real signed delivery and /readyz are still answered at once.
+func TestReceiver_RequestsWithoutAVerifiedDeliveryDontHoldTheCap(t *testing.T) {
+	s := newTestSigner(t)
+	v := &Verifier{}
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+	d := &fakeDeliveries{}
+	d.ready.Store(true)
+	rc := &Receiver{Deliveries: d, Verifier: v}
+	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		rc.Shutdown(ctx)
+	})
+	addr := rc.Addr().String()
+	var conns []net.Conn
+	t.Cleanup(func() {
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+	sent := 0
+	for i := range DefaultMaxConnections {
+		c, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		conns = append(conns, c)
+		head := []string{
+			"POST /v1/webhook HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1\r\nx\r\n",
+			forgedHead(i, "Transfer-Encoding: chunked\r\n") + "1\r\nx\r\n",
+			"GET /healthz HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\nx",
+		}[i%3]
+		n, err := io.WriteString(c, head)
+		require.NoError(t, err)
+		sent += n
+	}
+	time.Sleep(300 * time.Millisecond) // every request is in its handler, or past it
+	t.Logf("sent %d bytes on %d connections", sent, len(conns))
+
+	started := time.Now()
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a").Doc, &doc))
+	client := &http.Client{Timeout: 2 * time.Second}
+	req := s.request(t, "http://"+addr, "real-1", time.Now().Unix(), map[string]any{"type": "effect.apply", "effect": doc})
+	resp, err := client.Do(req)
+	require.NoError(t, err, "a real delivery")
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode, string(body))
+	assert.Equal(t, []string{"e1:1"}, d.Accepted())
+	resp, err = client.Get("http://" + addr + "/readyz")
+	require.NoError(t, err, "/readyz")
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Less(t, time.Since(started), time.Second)
 }
 
 // forgedHead is a webhook request's head that passes the header checks (fresh timestamp, a
