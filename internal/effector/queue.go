@@ -119,9 +119,12 @@ func (q *queue) Enqueue(t Task) {
 }
 
 // EnqueueOwed queues t unless the effect already has a call for its generation, or a newer
-// one, queued, running or waiting for its retry: a call the runtime owes the effect, not a
-// delivery (Runtime.enqueueOwed).
-func (q *queue) EnqueueOwed(t Task) {
+// one, queued, running or waiting for its retry, or owed (nil: always) says the call is no
+// longer owed: a call the runtime owes the effect, not a delivery (Runtime.enqueueOwed).
+// owed is checked under the queue's lock, after the calls in hand: a call for t that has
+// finished recorded what it produced (Store.MergeProduced) before the queue let it go, so
+// owed sees it.
+func (q *queue) EnqueueOwed(t Task, owed func() bool) {
 	q.mu.Lock()
 	if s := q.slots[t.EffectID]; s != nil {
 		if (s.running != nil && s.running.Generation >= t.Generation) ||
@@ -130,6 +133,10 @@ func (q *queue) EnqueueOwed(t Task) {
 			q.mu.Unlock()
 			return
 		}
+	}
+	if owed != nil && !owed() {
+		q.mu.Unlock()
+		return
 	}
 	q.mu.Unlock()
 	q.Enqueue(t)

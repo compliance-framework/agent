@@ -350,8 +350,19 @@ func (r *Runtime) enqueueBehind(entries []*Entry) {
 func (r *Runtime) enqueueOwed(plugin string, rt *pluginRT) {
 	for _, e := range r.entriesFor(r.registry.Load(), plugin) {
 		if e.owed() {
-			rt.q.EnqueueOwed(Task{EffectID: e.ID(), Generation: e.Generation()})
+			t := Task{EffectID: e.ID(), Generation: e.Generation()}
+			rt.q.EnqueueOwed(t, r.stillOwed(t))
 		}
+	}
+}
+
+// stillOwed reports, when called, whether the held effect is still at t's generation and
+// owed a call (Entry.owed), for queue.EnqueueOwed to check under its lock: a call for it
+// may have finished since the caller looked.
+func (r *Runtime) stillOwed(t Task) func() bool {
+	return func() bool {
+		e, ok := r.store.Get(t.EffectID)
+		return ok && e.Generation() == t.Generation && e.owed()
 	}
 }
 

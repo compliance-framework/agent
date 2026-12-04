@@ -188,17 +188,17 @@ func TestQueue_EnqueueOwedLeavesCallsInHand(t *testing.T) {
 
 	q.Enqueue(Task{"e1", 1})
 	waitUntil(t, "e1 running", func() bool { return len(q.Pending()) == 0 })
-	q.EnqueueOwed(Task{"e1", 1}) // running
+	q.EnqueueOwed(Task{"e1", 1}, nil) // running
 	q.Enqueue(Task{"e3", 1})
 	waitUntil(t, "e3 waiting for its retry", func() bool { mu.Lock(); defer mu.Unlock(); return runs[Task{"e3", 1}] == 1 })
-	q.EnqueueOwed(Task{"e3", 1}) // waiting for its retry
+	q.EnqueueOwed(Task{"e3", 1}, nil) // waiting for its retry
 	q.Pause()
 	q.Enqueue(Task{"e2", 1})
-	q.EnqueueOwed(Task{"e2", 1}) // queued
-	q.EnqueueOwed(Task{"e4", 1}) // nothing in hand: queued
+	q.EnqueueOwed(Task{"e2", 1}, nil) // queued
+	q.EnqueueOwed(Task{"e4", 1}, nil) // nothing in hand: queued
 	q.Resume()
 	close(release)
-	q.EnqueueOwed(Task{"e1", 2}) // newer: queued
+	q.EnqueueOwed(Task{"e1", 2}, nil) // newer: queued
 	waitUntil(t, "idle", func() bool { mu.Lock(); defer mu.Unlock(); return runs[Task{"e1", 2}] == 1 && runs[Task{"e4", 1}] == 1 })
 	time.Sleep(20 * time.Millisecond)
 	mu.Lock()
@@ -228,4 +228,24 @@ func TestQueue_StoppedQueueIsIdle(t *testing.T) {
 	assert.True(t, q.Drain(ctx), "Drain waited for the stopped queue's call")
 	close(release)
 	assert.Len(t, q.Pending(), 1, "e2 is never run")
+}
+
+// TestQueue_EnqueueOwedAsksWhetherTheCallIsStillOwed: with nothing in hand for the effect,
+// an owed call is queued only if owed says so. A call that has finished recorded what it
+// produced before the queue let it go, so owed sees it and the call isn't made twice.
+func TestQueue_EnqueueOwedAsksWhetherTheCallIsStillOwed(t *testing.T) {
+	var produced atomic.Bool
+	var runs atomic.Int32
+	q := newQueue(t.Context(), 1, func(context.Context, Task) bool {
+		runs.Add(1)
+		produced.Store(true) // as execFor merges the result before returning
+		return false
+	}, &sync.RWMutex{})
+	q.Enqueue(Task{"e1", 1})
+	waitUntil(t, "e1 done", func() bool { return runs.Load() == 1 && q.WaitIdle(t.Context()) })
+	q.EnqueueOwed(Task{"e1", 1}, func() bool { return !produced.Load() })
+	q.EnqueueOwed(Task{"e2", 1}, func() bool { return true })
+	waitUntil(t, "e2 done", func() bool { return runs.Load() == 2 })
+	time.Sleep(20 * time.Millisecond)
+	assert.EqualValues(t, 2, runs.Load(), "e1 isn't run again")
 }

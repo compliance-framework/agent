@@ -51,8 +51,9 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 		}
 		if a.Plugin != plugin {
 			// A configuration change moved the action to another plugin while the task was
-			// queued here: that plugin owes the call.
-			rt.q.EnqueueOwed(t)
+			// queued here: that plugin owes the call, unless it has made it already (the
+			// change queued it there too).
+			rt.q.EnqueueOwed(t, r.stillOwed(t))
 			return false
 		}
 		if reason := r.checkTarget(a, e); reason != "" {
