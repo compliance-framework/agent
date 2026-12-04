@@ -12,6 +12,8 @@ import (
 	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/pkg/effector/targets"
 	"github.com/hashicorp/go-hclog"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // Restart backoff for crashed plugins (plugin-runtime.md#processes).
@@ -42,6 +44,9 @@ type supervised struct {
 
 	stop chan struct{}
 	done chan struct{}
+	// wake makes the watcher check the process now, not at its next tick: a call or a
+	// delivery found it gone.
+	wake chan struct{}
 
 	// Restart backoff, used only by the watch goroutine: the next restart's delay, kept
 	// across crashes, and when the current process came up.
@@ -101,7 +106,21 @@ func (s *Supervisor) Supervise(spec *PluginSpec) {
 }
 
 func (s *Supervisor) newSupervised(spec *PluginSpec) *supervised {
-	return &supervised{name: spec.Name, spec: spec, logger: s.logger().Named(spec.Name), stop: make(chan struct{}), done: make(chan struct{})}
+	return &supervised{name: spec.Name, spec: spec, logger: s.logger().Named(spec.Name), stop: make(chan struct{}), done: make(chan struct{}), wake: make(chan struct{}, 1)}
+}
+
+// wakeWatcher makes the watcher check the process now.
+func (sp *supervised) wakeWatcher() {
+	select {
+	case sp.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Supervisor) get(name string) *supervised {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.plugins[name]
 }
 
 func (s *Supervisor) add(sp *supervised) {
@@ -227,7 +246,8 @@ func CapabilityFor(m *proto.Manifest, effect string) *proto.Capability {
 	return nil
 }
 
-// watch restarts the plugin when its process exits or stops answering pings.
+// watch restarts the plugin when its process exits or stops answering pings. It checks
+// every CheckInterval, and at once when woken (wakeWatcher).
 func (s *Supervisor) watch(sp *supervised) {
 	defer close(sp.done)
 	interval := s.CheckInterval
@@ -241,6 +261,7 @@ func (s *Supervisor) watch(sp *supervised) {
 		case <-sp.stop:
 			return
 		case <-ticker.C:
+		case <-sp.wake:
 		}
 		sp.mu.RLock()
 		proc := sp.proc
@@ -329,20 +350,50 @@ func (s *Supervisor) restart(sp *supervised) bool {
 	}
 }
 
-// Client returns the plugin's client while it is ready.
+// Client returns the plugin's client while it is ready. A process that has exited is not
+// ready, even before the watcher's next check: the watcher is woken to restart it.
 func (s *Supervisor) Client(name string) (Plugin, error) {
-	s.mu.Lock()
-	sp := s.plugins[name]
-	s.mu.Unlock()
+	sp := s.get(name)
 	if sp == nil {
 		return nil, ErrPluginUnavailable
 	}
 	sp.mu.RLock()
-	defer sp.mu.RUnlock()
-	if !sp.ready || sp.client == nil {
+	client, proc, ready := sp.client, sp.proc, sp.ready
+	sp.mu.RUnlock()
+	if !ready || client == nil || proc == nil {
 		return nil, ErrPluginUnavailable
 	}
-	return sp.client, nil
+	if proc.Exited() {
+		sp.wakeWatcher()
+		return nil, ErrPluginUnavailable
+	}
+	return client, nil
+}
+
+// Gone reports whether a call on client failed because the plugin process is gone rather
+// than answering: the call failed with gRPC Unavailable, and the process has been stopped
+// or replaced since, has exited, or doesn't answer a ping. The watcher is woken to restart
+// it. Any other error, or Unavailable from a process that still answers pings, is the
+// plugin's answer.
+func (s *Supervisor) Gone(name string, client Plugin, err error) bool {
+	if err == nil || status.Code(err) != codes.Unavailable {
+		return false
+	}
+	sp := s.get(name)
+	if sp == nil {
+		return true // stopped
+	}
+	sp.mu.RLock()
+	current, proc := sp.client, sp.proc
+	sp.mu.RUnlock()
+	if current != client || proc == nil {
+		return true // restarted or stopped since the call started
+	}
+	if !proc.Exited() && s.ping(proc) == nil {
+		return false
+	}
+	sp.wakeWatcher()
+	return true
 }
 
 // Ready reports whether the plugin is up and configured.

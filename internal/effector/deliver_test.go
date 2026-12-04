@@ -2,6 +2,8 @@ package effector
 
 import (
 	"context"
+	"net/http"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -9,6 +11,8 @@ import (
 	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // TestRuntime_AcceptedEffectsAreCalledOnce: an accepted delivery is applied and reported;
@@ -153,4 +157,49 @@ func TestRuntime_FetchedEffectsAreTargetChecked(t *testing.T) {
 	assert.Equal(t, 0, countPrefix(calls, "Apply:e-excluded"), "calls = %v", calls)
 	assert.Equal(t, 0, countPrefix(calls, "Apply:e-mismatch"), "calls = %v", calls)
 	assert.Equal(t, 3, r.Store().Len(), "refused effects stay held, so the held digest matches the API's")
+}
+
+// TestRuntime_CallOnGoneProcessIsNotReported: a call that fails because the plugin process
+// died under it (gRPC Unavailable, process exited) is not reported: no failed status, and
+// none carrying gRPC's transport text with the plugin's local socket path. The watcher is
+// woken (its interval is an hour here) and the restart's replay delivers the effect, so an
+// event effect, final once reported failed, isn't lost.
+func TestRuntime_CallOnGoneProcessIsNotReported(t *testing.T) {
+	l := &fakeLauncher{}
+	var calls atomic.Int32
+	l.plugin = &fakePlugin{apply: func(context.Context, map[string]any) (*proto.Result, error) {
+		if calls.Add(1) == 1 {
+			l.lastProc().Kill() // the process dies under the call
+			return nil, status.Error(codes.Unavailable, `connection error: desc = "transport: error while dialing: dial unix /tmp/plugin3973833201: connect: connection refused"`)
+		}
+		return &proto.Result{Status: ef.StatusApplied, Message: "posted"}, nil
+	}}
+	rep := &recordingReporter{}
+	r := New(Options{
+		Launcher:               l,
+		Reporter:               rep,
+		RetryBase:              time.Hour, // only the replay can deliver it again in time
+		RestartBase:            10 * time.Millisecond,
+		CheckInterval:          time.Hour,
+		PingTimeout:            50 * time.Millisecond,
+		SkipListenerForTests:   true,
+		DisableReconcileTimers: true,
+	})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	waitUntil(t, "ready", r.Ready)
+
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("ev", 7, "occurred", "occurred", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "replayed after the restart", func() bool { return countPrefix(rep.Reports(), "ev:7:applied:posted") == 1 })
+	assert.Equal(t, []string{"ev:7:applied:posted"}, rep.Reports())
+	assert.Equal(t, 2, l.Launches())
+}
+
+// TestNormalizeResult_UnavailableHidesTransportText: an Unavailable error's text (gRPC's
+// transport error, with the local socket path) never reaches a status message.
+func TestNormalizeResult_UnavailableHidesTransportText(t *testing.T) {
+	err := status.Error(codes.Unavailable, `connection error: desc = "transport: error while dialing: dial unix /tmp/plugin1: connect: connection refused"`)
+	res := normalizeResult(t.Context(), nil, err)
+	assert.Equal(t, ef.StatusFailed, res.GetStatus())
+	assert.Equal(t, "the plugin is unavailable", res.GetMessage())
 }
