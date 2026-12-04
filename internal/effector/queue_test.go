@@ -2,12 +2,14 @@ package effector
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestQueue_NewestGenerationWinsAndPerEffectSerialization(t *testing.T) {
@@ -248,4 +250,53 @@ func TestQueue_EnqueueOwedAsksWhetherTheCallIsStillOwed(t *testing.T) {
 	waitUntil(t, "e2 done", func() bool { return runs.Load() == 2 })
 	time.Sleep(20 * time.Millisecond)
 	assert.EqualValues(t, 2, runs.Load(), "e1 isn't run again")
+}
+
+// TestQueue_ConcurrentEnqueueOwedRunsTheCallOnce: two callers owing an effect the same call
+// at once (a configuration change and a task moved off another plugin) queue it once: the
+// slot checks, owed and the enqueue happen under one hold of the lock, so the second sees
+// the first's call queued or running, or owed false once it has run.
+func TestQueue_ConcurrentEnqueueOwedRunsTheCallOnce(t *testing.T) {
+	const effects = 3000
+	var mu sync.Mutex
+	runs := map[string]int{}
+	exec := func(_ context.Context, tk Task) bool {
+		time.Sleep(20 * time.Microsecond)
+		mu.Lock()
+		runs[tk.EffectID]++
+		mu.Unlock()
+		return false
+	}
+	q := newQueue(t.Context(), 64, exec, &sync.RWMutex{})
+	for i := range effects {
+		tk := Task{EffectID: strconv.Itoa(i), Generation: 1}
+		owed := func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return runs[tk.EffectID] == 0
+		}
+		var start, wg sync.WaitGroup
+		start.Add(1)
+		for range 2 {
+			wg.Go(func() {
+				start.Wait()
+				q.EnqueueOwed(tk, owed)
+			})
+		}
+		start.Done()
+		wg.Wait()
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	require.True(t, q.WaitIdle(ctx))
+	twice := 0
+	mu.Lock()
+	for _, n := range runs {
+		if n > 1 {
+			twice++
+		}
+	}
+	assert.Len(t, runs, effects)
+	mu.Unlock()
+	assert.Zero(t, twice, "%d of %d effects ran more than once", twice, effects)
 }

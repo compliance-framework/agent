@@ -86,10 +86,16 @@ func (q *queue) setMax(max int) {
 }
 
 // Enqueue queues t. An older generation than one queued or running is dropped; a newer one
-// replaces the queued one and cancels a pending retry.
+// replaces the queued one and cancels a pending retry. The same generation as a running call
+// runs again after it: a retry, or a replay after the plugin restarted (a redelivery of the
+// held generation isn't queued: Store.Offer answers it as a duplicate).
 func (q *queue) Enqueue(t Task) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	q.enqueueLocked(t)
+}
+
+func (q *queue) enqueueLocked(t Task) {
 	if q.stopped {
 		return
 	}
@@ -121,25 +127,24 @@ func (q *queue) Enqueue(t Task) {
 // EnqueueOwed queues t unless the effect already has a call for its generation, or a newer
 // one, queued, running or waiting for its retry, or owed (nil: always) says the call is no
 // longer owed: a call the runtime owes the effect, not a delivery (Runtime.enqueueOwed).
-// owed is checked under the queue's lock, after the calls in hand: a call for t that has
+// The checks and the enqueue happen under one hold of the queue's lock, so two callers
+// can't both queue the call. owed is checked after the calls in hand: a call for t that has
 // finished recorded what it produced (Store.MergeProduced) before the queue let it go, so
 // owed sees it.
 func (q *queue) EnqueueOwed(t Task, owed func() bool) {
 	q.mu.Lock()
+	defer q.mu.Unlock()
 	if s := q.slots[t.EffectID]; s != nil {
 		if (s.running != nil && s.running.Generation >= t.Generation) ||
 			(s.pending != nil && s.pending.Generation >= t.Generation) ||
 			(s.timer != nil && s.retryGen >= t.Generation) {
-			q.mu.Unlock()
 			return
 		}
 	}
 	if owed != nil && !owed() {
-		q.mu.Unlock()
 		return
 	}
-	q.mu.Unlock()
-	q.Enqueue(t)
+	q.enqueueLocked(t)
 }
 
 func (q *queue) dispatchLocked() {
