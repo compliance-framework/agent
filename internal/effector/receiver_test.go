@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -530,6 +531,101 @@ func TestReceiver_ConnectionsAtTheCap(t *testing.T) {
 		assert.Equal(t, http.StatusAccepted, <-codes)
 		assert.NoError(t, get(t, addr, 2*time.Second), "served once they ended")
 	})
+}
+
+// TestReceiver_SlowForgedRequestsDontTakeTheBudget: requests that look signed and announce
+// bodies adding up to the whole body budget, but send a byte each, stay well under the
+// connection cap, so none is closed to make room. A real signed delivery still fits: a
+// request is charged for the buffers it has filled, not for its Content-Length.
+func TestReceiver_SlowForgedRequestsDontTakeTheBudget(t *testing.T) {
+	s := newTestSigner(t)
+	v := &Verifier{}
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+	d := &fakeDeliveries{}
+	rc := &Receiver{Deliveries: d, Verifier: v}
+	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		rc.Shutdown(ctx)
+	})
+	addr := rc.Addr().String()
+	ts := time.Now().Unix()
+	prefix := len(fmt.Sprintf("forged-0.%d.", ts))
+	sent, forged := 0, 0
+	for left := DefaultBodyBudget; left > prefix+1; forged++ { // announced: the whole budget
+		cl := min(MaxWebhookBytes, left-prefix-1)
+		left -= cl + 1 + prefix
+		c, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = c.Close() })
+		n, err := io.WriteString(c, forgedHead(forged, fmt.Sprintf("Content-Length: %d\r\n", cl))+"x")
+		require.NoError(t, err)
+		sent += n
+	}
+	require.Less(t, forged+1, DefaultMaxConnections)
+	time.Sleep(200 * time.Millisecond) // every forged request is reading its body
+	t.Logf("sent %d bytes on %d connections", sent, forged)
+
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a").Doc, &doc))
+	req := s.request(t, "http://"+addr, "real-1", time.Now().Unix(), map[string]any{"type": "effect.apply", "effect": doc})
+	resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+	require.NoError(t, err)
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusAccepted, resp.StatusCode, string(body))
+	assert.Equal(t, []string{"e1:1"}, d.Accepted())
+}
+
+// TestReceiver_StalledBodiesAreCutOffAtTheDeadline: under the connection cap, a request that
+// looks signed and stalls after its first byte, or dribbles its body below MinBodyRate, is
+// answered (or its connection closed) once the body grace has passed, not at the server's
+// 1-minute ReadTimeout.
+func TestReceiver_StalledBodiesAreCutOffAtTheDeadline(t *testing.T) {
+	s := newTestSigner(t)
+	v := &Verifier{}
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+	const grace = 500 * time.Millisecond
+	rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: v, bodyGrace: grace}
+	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		rc.Shutdown(ctx)
+	})
+	addr := rc.Addr().String()
+	for _, dribble := range []bool{false, true} {
+		t.Run(fmt.Sprintf("dribble=%v", dribble), func(t *testing.T) {
+			c, err := net.Dial("tcp", addr)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = c.Close() })
+			started := time.Now()
+			_, err = io.WriteString(c, forgedHead(0, "Content-Length: 100000\r\n")+"x")
+			require.NoError(t, err)
+			stop := make(chan struct{})
+			defer close(stop)
+			if dribble { // a byte every 50ms: far below MinBodyRate
+				go func() {
+					for {
+						select {
+						case <-stop:
+							return
+						case <-time.After(50 * time.Millisecond):
+							if _, err := io.WriteString(c, "x"); err != nil {
+								return
+							}
+						}
+					}
+				}()
+			}
+			require.NoError(t, c.SetReadDeadline(time.Now().Add(5*time.Second)))
+			_, err = io.ReadAll(c) // the answer and a close, or a reset when bytes were still coming
+			var ne net.Error
+			assert.False(t, errors.As(err, &ne) && ne.Timeout(), "the request wasn't cut off: %v", err)
+			assert.Less(t, time.Since(started), grace+time.Second)
+		})
+	}
 }
 
 // TestReceiver_RequestsWithoutAVerifiedDeliveryDontHoldTheCap: DefaultMaxConnections
