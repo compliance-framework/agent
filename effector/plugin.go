@@ -31,7 +31,10 @@
 // within one agent process, every later call for the effect (a newer generation, a replay
 // after a plugin restart, Reconcile) gets them. They are lost only when the agent restarts
 // before the API accepted them (the next agent replays the API's document), or when the API
-// refuses the report carrying them for good.
+// refuses the report carrying them for good. A link needs a rel and an https href with a
+// host: the API drops any other (it notes "dropped N invalid links" in the stored message),
+// and so does the agent, so the effect never gets it back. A result whose links are all
+// dropped leaves the effect without links.
 //
 // Refs and links are untrusted: they are data round-tripped through the API, which the
 // agent can't verify, and the agent checks only the effect's target, never them. A plugin

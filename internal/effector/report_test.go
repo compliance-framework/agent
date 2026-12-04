@@ -14,6 +14,7 @@ import (
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
+	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -790,4 +791,92 @@ func TestRuntime_RefsOfARetrySurviveADocumentBuiltBeforeTheAccept(t *testing.T) 
 		held, _ := r.Store().Get("e1")
 		return held.AppliedGeneration() == 2
 	})
+}
+
+// TestRuntime_LinksTheAPIDropsAreNotKept: Apply(1) returns an http link and an https one.
+// The API keeps only the https link (ValidLinks) and notes the other in the message. The
+// held effect mirrors that at once, a document from the API with the refs and the https
+// link settles the local record, and the http link is neither sent again nor given back to
+// the plugin.
+func TestRuntime_LinksTheAPIDropsAreNotKept(t *testing.T) {
+	const target = "slack-channel:#platform-a"
+	https := map[string]any{"rel": "ui", "href": "https://chat.example/m1"}
+	var mu sync.Mutex
+	var seen []any // the applied links each Apply got
+	p := &fakePlugin{apply: func(_ context.Context, doc map[string]any) (*proto.Result, error) {
+		applied, _ := doc["applied"].(map[string]any)
+		mu.Lock()
+		seen = append(seen, applied["links"])
+		mu.Unlock()
+		if doc["generation"] == float64(1) {
+			return &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"msg": "m1"}), Links: []*proto.Link{
+				{Rel: "thread", Href: "http://chat.example/m1"}, {Rel: "ui", Href: "https://chat.example/m1"}}}, nil
+		}
+		return &proto.Result{Status: ef.StatusApplied, Message: "updated"}, nil
+	}}
+	rep := &funcReporter{}
+	r, _ := newTestRuntime(t, p, rep)
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", target)).Status)
+	waitUntil(t, "g1 accepted", func() bool {
+		held, _ := r.Store().Get("e1")
+		return held.AppliedGeneration() == 1
+	})
+	held, _ := r.Store().Get("e1")
+	assert.Equal(t, []any{https}, appliedOf(t, held)["links"], "the held effect keeps the links the API keeps")
+	assert.Equal(t, "dropped 1 invalid link", appliedOf(t, held)["message"])
+
+	// Generation 2, as the API builds it after accepting that report.
+	g2 := withAppliedDoc(t, effectDoc("e1", 2, "updated", "active", target), 1, ef.StatusApplied, map[string]any{"msg": "m1"})
+	g2, err := g2.withApplied(1, &proto.Result{Status: ef.StatusApplied, Message: "dropped 1 invalid link",
+		Links: []*proto.Link{{Rel: "ui", Href: "https://chat.example/m1"}}}, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, r.Accept(g2).Status)
+	waitUntil(t, "g2 reported", func() bool { return len(rep.Attempts()) == 2 })
+	_, local := r.Store().WithLocal("e1", &proto.Result{})
+	assert.Nil(t, local, "the record is settled once a document has what the API keeps")
+	last := rep.Attempts()[1]
+	assert.Empty(t, last.res.GetLinks(), "g2's report doesn't send the dropped link again")
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []any{nil, []any{https}}, seen, "the plugin never gets the dropped link back")
+}
+
+// TestAPILinks: the links a status report keeps, by the API's rule (StorableStatusReport,
+// then ValidLinks): rel and title stored without NUL and with invalid UTF-8 replaced, then
+// kept when the rel isn't blank and the href parses as https with a host.
+func TestAPILinks(t *testing.T) {
+	res := &proto.Result{Links: []*proto.Link{
+		{Rel: "ui", Href: "https://chat.example/m1", Title: "M\x001"},
+		{Rel: "thread", Href: "http://chat.example/m1"},
+		{Rel: " \t", Href: "https://chat.example/m2"},
+		{Rel: "\x00", Href: "https://chat.example/m3"},
+		{Rel: "nohost", Href: "https:///m4"},
+		{Rel: "bad", Href: "https://chat.example/%zz"},
+		{Rel: "upper", Href: "HTTPS://chat.example/m5"},
+		{Rel: "relative", Href: "/m6"},
+	}}
+	links, dropped := apiLinks(res)
+	assert.Equal(t, []sdktypes.EffectLink{
+		{Rel: "ui", Href: "https://chat.example/m1", Title: "M1"},
+		{Rel: "upper", Href: "HTTPS://chat.example/m5"},
+	}, links)
+	assert.Equal(t, 6, dropped)
+	links, dropped = apiLinks(&proto.Result{})
+	assert.Nil(t, links)
+	assert.Zero(t, dropped)
+
+	// Only dropped links: the record keeps no links, and is settled by the refs alone.
+	s := NewStore()
+	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")))
+	require.NoError(t, s.MergeProduced("e1", 1, &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"msg": "m1"}),
+		Links: []*proto.Link{{Rel: "ui", Href: "https://chat.example/m1"}}}))
+	require.NoError(t, s.MergeProduced("e1", 1, &proto.Result{Status: ef.StatusApplied, Links: []*proto.Link{{Rel: "thread", Href: "http://chat.example/m1"}}}))
+	held, _ := s.Get("e1")
+	assert.Equal(t, []any{}, appliedOf(t, held)["links"], "the API keeps no links from that result")
+	res2, local := s.WithLocal("e1", &proto.Result{})
+	require.NotNil(t, local)
+	assert.Empty(t, res2.GetLinks())
+	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 2, "activated", "active", "slack-channel:#platform-a"), 1, ef.StatusApplied, map[string]any{"msg": "m1"})))
+	_, local = s.WithLocal("e1", &proto.Result{})
+	assert.Nil(t, local)
 }

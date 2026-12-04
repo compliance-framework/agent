@@ -7,9 +7,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -25,24 +27,26 @@ const DefaultDroppedTTL = 25 * time.Hour
 
 // withApplied returns a copy of e whose applied block has a status report for generation gen
 // merged in, the way the API stores it (wire-interface.md "Status"): status and message
-// replaced, links replaced when the report has some, refs merged key by key (a null value
-// removes the key). A report for an older generation than the applied one only merges refs.
-// The rest of the document is kept byte for byte.
+// replaced, links replaced when the report has some (those the API keeps, apiLinks, and
+// the message noting the others), refs merged key by key (a null value removes the key). A
+// report for an older generation than the applied one only merges refs. The rest of the
+// document is kept byte for byte.
 func (e *Entry) withApplied(gen int64, res *proto.Result, at time.Time) (*Entry, error) {
 	doc, applied, err := e.appliedBlock()
 	if err != nil {
 		return nil, err
 	}
 	if gen >= e.AppliedGeneration() {
+		links, dropped := apiLinks(res)
 		applied["generation"] = gen
 		applied["status"] = res.GetStatus()
-		if res.GetMessage() != "" {
-			applied["message"] = res.GetMessage()
+		if msg := withDroppedLinks(storableText(res.GetMessage()), dropped); msg != "" {
+			applied["message"] = msg
 		} else {
 			delete(applied, "message")
 		}
-		if len(res.GetLinks()) > 0 {
-			applied["links"] = resultLinks(res)
+		if links != nil {
+			applied["links"] = links
 		}
 		applied["at"] = at.UTC().Format(time.RFC3339Nano)
 	}
@@ -178,13 +182,56 @@ func mergeRefs(applied map[string]any, res *proto.Result) {
 	}
 }
 
-// resultLinks is res's links as the API stores them.
+// resultLinks is res's links as the API stores them (apiLinks): empty, not nil, when it
+// keeps none of them.
 func resultLinks(res *proto.Result) []sdktypes.EffectLink {
-	links := make([]sdktypes.EffectLink, 0, len(res.GetLinks()))
-	for _, l := range res.GetLinks() {
-		links = append(links, sdktypes.EffectLink{Rel: l.GetRel(), Href: l.GetHref(), Title: l.GetTitle()})
+	links, _ := apiLinks(res)
+	if links == nil {
+		links = []sdktypes.EffectLink{}
 	}
 	return links
+}
+
+// apiLinks is res's links as the API keeps them from a status report, and how many it
+// drops, by the API's own rule (api internal/service/effector, StorableStatusReport then
+// ValidLinks): each link's rel and title made storable (storableText), then kept when its
+// rel isn't blank and its href parses as a URL with the https scheme and a host. nil when
+// res has no links: the API then keeps the links it has.
+func apiLinks(res *proto.Result) ([]sdktypes.EffectLink, int) {
+	if len(res.GetLinks()) == 0 {
+		return nil, 0
+	}
+	kept := make([]sdktypes.EffectLink, 0, len(res.GetLinks()))
+	for _, l := range res.GetLinks() {
+		link := sdktypes.EffectLink{Rel: storableText(l.GetRel()), Href: l.GetHref(), Title: storableText(l.GetTitle())}
+		u, err := url.Parse(link.Href)
+		if strings.TrimSpace(link.Rel) == "" || err != nil || u.Scheme != "https" || u.Host == "" {
+			continue
+		}
+		kept = append(kept, link)
+	}
+	return kept, len(res.GetLinks()) - len(kept)
+}
+
+// storableText is s as the API stores an agent's free text (effectors.StorableText without
+// a length limit): invalid UTF-8 replaced with U+FFFD, NUL bytes dropped.
+func storableText(s string) string {
+	return strings.ReplaceAll(strings.ToValidUTF8(s, "\uFFFD"), "\x00", "")
+}
+
+// withDroppedLinks is message as the API stores it with dropped links noted.
+func withDroppedLinks(message string, dropped int) string {
+	if dropped == 0 {
+		return message
+	}
+	note := fmt.Sprintf("dropped %d invalid links", dropped)
+	if dropped == 1 {
+		note = "dropped 1 invalid link"
+	}
+	if strings.TrimSpace(message) == "" {
+		return note
+	}
+	return message + " (" + note + ")"
 }
 
 // Offer is the outcome of offering a delivered generation to the store.
@@ -385,11 +432,7 @@ func (s *Store) MergeProduced(id string, gen int64, res *proto.Result) error {
 	if next != cur {
 		s.seq++
 		next.mergeSeq = s.seq
-		rec := s.local[id]
-		if rec == nil {
-			rec = &localRecord{}
-		}
-		s.local[id] = &localRecord{res: overResult(rec.res, &proto.Result{Refs: res.GetRefs(), Links: res.GetLinks()})}
+		s.recordLocked(id, res)
 	}
 	if gen == cur.Generation() {
 		if next == cur {
@@ -400,6 +443,33 @@ func (s *Store) MergeProduced(id string, gen int64, res *proto.Result) error {
 	}
 	s.entries[id] = next
 	return nil
+}
+
+// recordLocked merges the refs and links of res, a result the plugin returned, into effect
+// id's local record. The links are those the API keeps (apiLinks): one it drops would never
+// appear in its documents, so the record would never be reflected, and every later report
+// would send the link again. When the result has links but the API keeps none of them, the
+// record keeps no links either. A record left with neither refs nor links is dropped. s.mu
+// is held.
+func (s *Store) recordLocked(id string, res *proto.Result) {
+	next := &proto.Result{Refs: res.GetRefs()}
+	links, _ := apiLinks(res)
+	for _, l := range links {
+		next.Links = append(next.Links, &proto.Link{Rel: l.Rel, Href: l.Href, Title: l.Title})
+	}
+	var prev *proto.Result
+	if rec := s.local[id]; rec != nil {
+		prev = rec.res
+	}
+	merged := overResult(prev, next)
+	if len(res.GetLinks()) > 0 {
+		merged.Links = next.Links
+	}
+	if merged.GetRefs() == nil && len(merged.GetLinks()) == 0 {
+		delete(s.local, id)
+		return
+	}
+	s.local[id] = &localRecord{res: merged}
 }
 
 // withLocalLocked returns e, a document from the API, with the effect's local record merged
