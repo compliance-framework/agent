@@ -1,0 +1,5 @@
+lisa-design:
+- G1: one registration worker per runtime (registrar.go) owns every Register call, startup included; there is no per-change goroutine any more. Requests are want/done counters, so any number of changes coalesce into the next send.
+- G1: the worker builds the body when it sends (latest config), and sends one request at a time, so an older body can't commit after a newer one starts. A newer request during a failure backoff wakes the worker and retries at once.
+- G1: the worker doesn't register while any plugin is changing (rt.changing), polling every 50ms, so a body never lacks a manifest that is mid-restart. Waiting on any plugin (not just the touched ones) is deliberate: the body covers every plugin.
+- G1: after a successful send it reconciles the union of touched effectors from every request it covered (re-merged on failure), as reregister did.
