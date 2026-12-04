@@ -21,14 +21,29 @@ import (
 const (
 	// MaxWebhookBytes bounds a delivery body.
 	MaxWebhookBytes = 10 << 20
-	// DefaultBodyBudget bounds the delivery bodies being read at once, counted by their
-	// Content-Length (MaxWebhookBytes when unknown). A request that doesn't fit is answered
-	// 503 before its body is read; the API retries it.
-	DefaultBodyBudget = 64 << 20
-	// DefaultMaxConnections bounds the listener's open connections. Past it, new connections
-	// wait in the kernel's accept queue until one closes.
+	// DefaultBodyBudget bounds the delivery body buffers allocated at once, counted as they
+	// grow with what was received, not by the Content-Length: a buffer doubles only when
+	// full, and a request's replaced buffers stay counted until it ends, so a sender holds at
+	// most about four times what it sent. A request that doesn't fit is answered 503 (the API
+	// retries it). 48 MiB keeps the heap's growth under a flood of unsigned bodies to about
+	// 64 MiB: buffers replaced or refused are garbage until the next GC.
+	DefaultBodyBudget = 48 << 20
+	// DefaultMaxConnections bounds the listener's open connections. At the cap, the
+	// connection that has been waiting longest for a request (idle, or new and still in its
+	// handshake or headers) is closed to make room; when every connection has a request in
+	// a handler, new connections wait in the kernel's accept queue until one closes.
 	DefaultMaxConnections = 256
+	// BodyGrace and MinBodyRate bound how long a delivery body may take: it must arrive
+	// within BodyGrace plus its received size at MinBodyRate, so a sender that stalls is cut
+	// off after about BodyGrace.
+	BodyGrace   = 5 * time.Second
+	MinBodyRate = 1 << 20 // bytes a second
+	// firstBodyBuffer is the size of a body's first buffer; it doubles as the body arrives.
+	firstBodyBuffer = 64 << 10
 )
+
+// errBodyBudget is a body that didn't fit in the body budget.
+var errBodyBudget = errors.New("too many deliveries being read")
 
 // webhookBody is a delivery; effect is kept raw: it is the effect document plugins get.
 type webhookBody struct {
@@ -61,9 +76,11 @@ type Receiver struct {
 	Metrics    *Metrics // nil: no /metrics, nothing counted
 	Logger     hclog.Logger
 
-	// bodyBudget and maxConns override DefaultBodyBudget and DefaultMaxConnections (tests).
+	// bodyBudget, maxConns and bodyGrace override DefaultBodyBudget, DefaultMaxConnections
+	// and BodyGrace (tests).
 	bodyBudget int64
 	maxConns   int
+	bodyGrace  time.Duration
 	bodiesOnce sync.Once
 	bodies     *semaphore.Weighted
 
@@ -142,26 +159,43 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 		rc.reject(w, http.StatusRequestEntityTooLarge, "too-large", "body exceeds 10 MiB")
 		return
 	}
-	// Everything that can be checked without the body is, before reading it: an unsigned
-	// request is refused unread.
+	// Everything that can be checked without the body is, before reading it: a request
+	// without well-formed, fresh webhook headers is refused unread. One that only looks
+	// signed can't be told apart before its body is read: the body is read only as fast as
+	// it arrives (BodyGrace plus MinBodyRate), and the budget is charged for what it sent.
 	id := r.Header.Get(HeaderWebhookID)
 	check, err := rc.Verifier.Precheck(id, r.Header.Get(HeaderWebhookTimestamp), r.Header.Get(HeaderWebhookSignature))
 	if err != nil {
 		rc.rejectUnverified(w, err)
 		return
 	}
-	weight := r.ContentLength
-	if weight < 0 {
-		weight = MaxWebhookBytes
-	}
 	bodies := rc.bodySemaphore()
-	if !bodies.TryAcquire(weight) {
+	var charged int64
+	defer func() { bodies.Release(charged) }()
+	charge := func(n int) bool {
+		if !bodies.TryAcquire(int64(n)) {
+			return false
+		}
+		charged += int64(n)
+		return true
+	}
+	grace := rc.bodyGrace
+	if grace <= 0 {
+		grace = BodyGrace
+	}
+	ctl, start := http.NewResponseController(w), time.Now()
+	received := func(n int) {
+		// Not supported by every ResponseWriter (tests' recorders): the server's ReadTimeout
+		// still bounds the read then.
+		_ = ctl.SetReadDeadline(start.Add(grace + time.Duration(n)*time.Second/MinBodyRate))
+	}
+	received(0)
+	signed, err := readSigned(r.Body, check.Prefix, r.ContentLength, charge, received)
+	if errors.Is(err, errBodyBudget) {
 		w.Header().Set("Retry-After", "1")
 		rc.reject(w, http.StatusServiceUnavailable, "busy", "too many deliveries being read; retry")
 		return
 	}
-	defer bodies.Release(weight)
-	signed, err := readSigned(r.Body, check.Prefix, r.ContentLength)
 	if err != nil {
 		rc.reject(w, http.StatusBadRequest, "unreadable-body", err.Error())
 		return
@@ -226,27 +260,40 @@ func (rc *Receiver) rejectUnverified(w http.ResponseWriter, err error) {
 	}
 }
 
-// readSigned reads a body of at most MaxWebhookBytes (+1, to detect a longer one) into a
-// single buffer that starts with prefix, so the signed content needs no copy. With a known
-// length the buffer is allocated once at its size.
-func readSigned(body io.Reader, prefix string, length int64) ([]byte, error) {
-	limit := int64(MaxWebhookBytes) + 1
-	size := limit
-	if length >= 0 && length < limit {
-		size = length + 1 // +1 so a body longer than announced is noticed by EOF
+// readSigned reads a body of at most MaxWebhookBytes (+1, to detect a longer one) into one
+// buffer that starts with prefix, so the signed content needs no further copy. The buffer
+// starts at firstBodyBuffer and doubles only when full, up to the Content-Length (+1, so a
+// longer body is noticed): what it holds follows what was received, not what was announced.
+// Every buffer is charged first (errBodyBudget when charge refuses it; the caller releases
+// the charges once the request is done, the replaced buffers included). received is called
+// with the body bytes read so far.
+func readSigned(body io.Reader, prefix string, length int64, charge func(int) bool, received func(int)) ([]byte, error) {
+	limit := MaxWebhookBytes + 1
+	final := limit
+	if length >= 0 && length < int64(limit) {
+		final = int(length) + 1
 	}
-	if length < 0 {
-		size = 512 // unknown length: grow as read
+	size := min(final, firstBodyBuffer)
+	if !charge(len(prefix) + size) {
+		return nil, errBodyBudget
 	}
-	buf := make([]byte, len(prefix), len(prefix)+int(size))
+	buf := make([]byte, len(prefix), len(prefix)+size)
 	copy(buf, prefix)
-	r := io.LimitReader(body, limit)
+	r := io.LimitReader(body, int64(limit))
 	for {
 		if len(buf) == cap(buf) {
-			buf = append(buf, 0)[:len(buf)]
+			if size == final {
+				return buf, nil // limit+1 or length+1 bytes: the caller sees it's too long
+			}
+			size = min(2*size, final)
+			if !charge(len(prefix) + size) {
+				return nil, errBodyBudget
+			}
+			buf = append(make([]byte, 0, len(prefix)+size), buf...)
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
+		received(len(buf) - len(prefix))
 		if err == io.EOF {
 			return buf, nil
 		}
@@ -256,32 +303,96 @@ func readSigned(body io.Reader, prefix string, length int64) ([]byte, error) {
 	}
 }
 
-// limitListener accepts at most n connections at once: past it, Accept waits until one
-// closes (the extra connections wait in the kernel's accept queue, holding no descriptor
-// in the agent). As golang.org/x/net/netutil.LimitListener.
+// limitListener accepts at most n connections at once, as
+// golang.org/x/net/netutil.LimitListener. At the cap it closes the connection that has been
+// waiting longest for a request (idle between requests, or new and still in its TLS
+// handshake or headers: http.Server's StateIdle and StateNew, reported to connState), so
+// connections that send nothing can't hold the cap. Only when every connection has a
+// request in a handler does a new connection wait, until one closes or becomes idle (the
+// next ones wait in the kernel's accept queue, holding no descriptor in the agent).
 type limitListener struct {
 	net.Listener
 	sem       chan struct{}
 	done      chan struct{}
 	closeOnce sync.Once
+
+	mu      sync.Mutex
+	waiting map[net.Conn]time.Time // connections without a request in progress, and since when
+	wake    chan struct{}          // a connection started waiting
 }
 
 func newLimitListener(l net.Listener, n int) *limitListener {
-	return &limitListener{Listener: l, sem: make(chan struct{}, n), done: make(chan struct{})}
+	return &limitListener{Listener: l, sem: make(chan struct{}, n), done: make(chan struct{}),
+		waiting: map[net.Conn]time.Time{}, wake: make(chan struct{}, 1)}
 }
 
-func (l *limitListener) Accept() (net.Conn, error) {
-	select {
-	case l.sem <- struct{}{}:
-	case <-l.done:
-		return nil, net.ErrClosed
+// connState is http.Server.ConnState: it tracks the connections waiting for a request.
+func (l *limitListener) connState(c net.Conn, state http.ConnState) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	switch state {
+	case http.StateNew, http.StateIdle:
+		l.waiting[c] = time.Now()
+		select {
+		case l.wake <- struct{}{}:
+		default:
+		}
+	default: // active, hijacked or closed
+		delete(l.waiting, c)
 	}
+}
+
+// evict closes the connection that has been waiting longest for a request, if any.
+func (l *limitListener) evict() bool {
+	l.mu.Lock()
+	var oldest net.Conn
+	var since time.Time
+	for c, t := range l.waiting {
+		if oldest == nil || t.Before(since) {
+			oldest, since = c, t
+		}
+	}
+	delete(l.waiting, oldest)
+	l.mu.Unlock()
+	if oldest == nil {
+		return false
+	}
+	if tc, ok := oldest.(*tls.Conn); ok {
+		oldest = tc.NetConn() // no close_notify: the peer may not be reading
+	}
+	_ = oldest.Close() // releases its slot; the server's goroutine for it ends on the error
+	return true
+}
+
+// Accept takes the next connection, then a slot for it: at the cap it closes the
+// connection waiting longest for a request, or, when none is, holds the new connection (one
+// descriptor past the cap) until a slot frees or a connection starts waiting.
+func (l *limitListener) Accept() (net.Conn, error) {
 	c, err := l.Listener.Accept()
 	if err != nil {
-		<-l.sem
 		return nil, err
 	}
-	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
+	for {
+		select {
+		case l.sem <- struct{}{}:
+			return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
+		case <-l.done:
+			_ = c.Close()
+			return nil, net.ErrClosed
+		default:
+		}
+		if l.evict() {
+			continue
+		}
+		select {
+		case l.sem <- struct{}{}:
+			return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
+		case <-l.wake:
+		case <-l.done:
+			_ = c.Close()
+			return nil, net.ErrClosed
+		}
+	}
 }
 
 func (l *limitListener) Close() error {
@@ -317,7 +428,8 @@ func (rc *Receiver) Start(cfg *Config) error {
 	if maxConns <= 0 {
 		maxConns = DefaultMaxConnections
 	}
-	var ln net.Listener = newLimitListener(tcp, maxConns)
+	limited := newLimitListener(tcp, maxConns)
+	var ln net.Listener = limited
 	if cfg.TLSCert != "" {
 		certs, err := newCertReloader(cfg.TLSCert, cfg.TLSKey, rc.logger())
 		if err != nil {
@@ -328,8 +440,10 @@ func (rc *Receiver) Start(cfg *Config) error {
 	}
 	rc.addr = ln.Addr()
 	// Bounded reads: the listener is reachable by anyone who can reach the agent, and
-	// only a signed body is acted on.
-	rc.srv = &http.Server{Handler: rc.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, IdleTimeout: 2 * time.Minute, MaxHeaderBytes: MaxHeaderBytes}
+	// only a signed body is acted on (see webhook and limitListener for the body and
+	// connection limits).
+	rc.srv = &http.Server{Handler: rc.Handler(), ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute,
+		IdleTimeout: 2 * time.Minute, MaxHeaderBytes: MaxHeaderBytes, ConnState: limited.connState}
 	rc.done = make(chan struct{})
 	go func() {
 		defer close(rc.done)

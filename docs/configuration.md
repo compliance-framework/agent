@@ -417,10 +417,16 @@ What the agent does with them:
   logs a 431. Either way the agent doesn't hold that generation, so the held digests differ and the next heartbeat's
   resync fetches it. A proxy in front of the listener must keep a delivery's headers under the cap.
 - Before reading a body the listener checks the webhook headers, the timestamp window, that it has delivery keys and
-  the number of signatures, so an unsigned request is refused unread (401, or 503 without keys); a Content-Length over
-  10 MiB is answered 413. At most 64 MiB of bodies are read at once, counted by Content-Length (10 MiB when unknown):
-  a delivery that doesn't fit is answered 503 with `Retry-After: 1`, and the API retries it. The listener keeps at most
-  256 connections open; further connections wait in the kernel's accept queue until one closes.
+  the number of signatures. A request that fails these is answered unread (401, or 503 without keys), and a
+  Content-Length over 10 MiB is answered 413 unread. A request that passes them, including one that only looks signed,
+  has its body read before the signature can be checked, only as fast as it arrives: the body must arrive within 5s
+  plus 1s per MiB received, or the connection is closed. A body's buffer starts at 64 KiB and doubles as the body
+  arrives; at most 48 MiB of buffers are allocated at once (a request's replaced buffers count until it ends), so a
+  sender holds at most about four times what it has sent. A delivery that doesn't fit is answered 503 with
+  `Retry-After: 1`, and the API retries it.
+- The listener keeps at most 256 connections open. At the cap it closes the connection that has waited longest for a
+  request: idle between requests, or new and still in its TLS handshake or headers (which must arrive within 10s).
+  Only when all 256 have a request in progress do new connections wait in the kernel's accept queue until one ends.
 - On SIGINT/SIGTERM, deliveries get 503 and `/readyz` fails at once. In-flight calls and a `Reconcile` in flight
   finish (up to `apply_timeout`, as before a configuration-change restart) and their status reports are sent (up to
   10s), all within 30s, while the collector runs stop; then the plugins and the listener stop.

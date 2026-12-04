@@ -1,6 +1,7 @@
 package effector
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -429,45 +430,155 @@ func TestReceiver_RefusesUnsignedRequestsUnread(t *testing.T) {
 	})
 }
 
-// TestReceiver_ConnectionsOverTheCapWait: past the connection cap a new connection isn't
-// served (it waits in the accept queue, holding no descriptor in the agent) until one of
-// the open connections closes.
-func TestReceiver_ConnectionsOverTheCapWait(t *testing.T) {
-	rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: &Verifier{}, maxConns: 2}
-	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
-	t.Cleanup(func() { rc.Shutdown(t.Context()) })
-	addr := rc.Addr().String()
-	var idle []net.Conn
-	for range 2 {
-		c, err := net.Dial("tcp", addr)
-		require.NoError(t, err)
-		idle = append(idle, c)
-	}
-	t.Cleanup(func() {
-		for _, c := range idle {
-			_ = c.Close()
-		}
-	})
-	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
-	get := func(timeout time.Duration) error {
-		ctx, cancel := context.WithTimeout(t.Context(), timeout)
-		defer cancel()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/healthz", nil)
-		require.NoError(t, err)
-		resp, err := client.Do(req)
+// TestReceiver_ConnectionsAtTheCap: at the connection cap, a connection waiting for a
+// request (new, or idle after one) is closed to make room, so a new request is served.
+// Connections with a request in a handler aren't: a new connection waits until one ends,
+// and a body that stalls ends its request after the body grace.
+func TestReceiver_ConnectionsAtTheCap(t *testing.T) {
+	get := func(t *testing.T, addr string, timeout time.Duration) error {
+		client := &http.Client{Timeout: timeout, Transport: &http.Transport{DisableKeepAlives: true}}
+		resp, err := client.Get("http://" + addr + "/healthz")
 		if err == nil {
 			_ = resp.Body.Close()
 		}
 		return err
 	}
-	assert.Error(t, get(300*time.Millisecond), "a connection over the cap was served")
-	require.NoError(t, idle[0].Close())
-	assert.NoError(t, get(5*time.Second), "a connection under the cap after one closed")
+	t.Run("waiting connections make room", func(t *testing.T) {
+		rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: &Verifier{}, maxConns: 2}
+		require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+		t.Cleanup(func() { rc.Shutdown(t.Context()) })
+		addr := rc.Addr().String()
+		silent, err := net.Dial("tcp", addr) // sends nothing
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = silent.Close() })
+		idle, err := net.Dial("tcp", addr) // one request, then idle (keep-alive)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = idle.Close() })
+		_, err = io.WriteString(idle, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+		require.NoError(t, err)
+		resp, err := http.ReadResponse(bufio.NewReader(idle), nil)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		assert.NoError(t, get(t, addr, 2*time.Second), "a new connection at the cap")
+		assert.NoError(t, get(t, addr, 2*time.Second), "another one")
+		_ = silent.SetReadDeadline(time.Now().Add(2 * time.Second))
+		_, err = silent.Read(make([]byte, 1))
+		assert.ErrorIs(t, err, io.EOF, "the connection waiting longest was closed")
+	})
+	t.Run("requests in a handler aren't closed", func(t *testing.T) {
+		s := newTestSigner(t)
+		v := &Verifier{}
+		require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+		rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: v, maxConns: 2, bodyGrace: 2 * time.Second}
+		require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+		t.Cleanup(func() { rc.Shutdown(t.Context()) })
+		addr := rc.Addr().String()
+		started := time.Now()
+		for i := range 2 { // past the header checks, then the body stalls
+			c, err := net.Dial("tcp", addr)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = c.Close() })
+			_, err = io.WriteString(c, forgedHead(i, "Content-Length: 1000\r\n")+"x")
+			require.NoError(t, err)
+		}
+		time.Sleep(200 * time.Millisecond)
+		assert.Error(t, get(t, addr, 500*time.Millisecond), "a connection was closed mid-request")
+		assert.NoError(t, get(t, addr, 5*time.Second), "served once a stalled body ran out of time")
+		assert.Less(t, time.Since(started), 4*time.Second)
+	})
+}
+
+// forgedHead is a webhook request's head that passes the header checks (fresh timestamp, a
+// well-formed signature) without being signed.
+func forgedHead(i int, extra string) string {
+	sig := "v1a," + base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	return fmt.Sprintf("POST /v1/webhook HTTP/1.1\r\nHost: x\r\nwebhook-id: forged-%d\r\nwebhook-timestamp: %d\r\n"+
+		"webhook-signature: %s\r\nccf-effector-protocol: 1\r\n%s\r\n", i, time.Now().Unix(), sig, extra)
+}
+
+// TestReceiver_SlowForgedRequestsAndIdleConnectionsDontBlockDeliveries: with the default
+// limits, requests that look signed and announce 10 MiB (or a chunked body) but send a
+// byte, and DefaultMaxConnections idle keep-alive connections, cost the sender a few KB.
+// A real signed delivery and /readyz are still answered at once, and the forged requests
+// are cut off after the body grace.
+func TestReceiver_SlowForgedRequestsAndIdleConnectionsDontBlockDeliveries(t *testing.T) {
+	for _, chunked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("chunked=%v", chunked), func(t *testing.T) {
+			s := newTestSigner(t)
+			v := &Verifier{}
+			require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+			d := &fakeDeliveries{}
+			d.ready.Store(true)
+			rc := &Receiver{Deliveries: d, Verifier: v, bodyGrace: 3 * time.Second}
+			require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+				defer cancel()
+				rc.Shutdown(ctx)
+			})
+			addr := rc.Addr().String()
+			var conns []net.Conn
+			t.Cleanup(func() {
+				for _, c := range conns {
+					_ = c.Close()
+				}
+			})
+			sent := 0
+			var forged []net.Conn
+			for i := range DefaultBodyBudget/MaxWebhookBytes + 2 { // announced: more than the budget
+				c, err := net.Dial("tcp", addr)
+				require.NoError(t, err)
+				conns, forged = append(conns, c), append(forged, c)
+				head := forgedHead(i, fmt.Sprintf("Content-Length: %d\r\n", MaxWebhookBytes)) + "x"
+				if chunked {
+					head = forgedHead(i, "Transfer-Encoding: chunked\r\n") + "1\r\nx\r\n"
+				}
+				n, err := io.WriteString(c, head)
+				require.NoError(t, err)
+				sent += n
+			}
+			for range DefaultMaxConnections {
+				c, err := net.Dial("tcp", addr)
+				require.NoError(t, err)
+				conns = append(conns, c)
+				n, err := io.WriteString(c, "GET /healthz HTTP/1.1\r\nHost: x\r\n\r\n")
+				require.NoError(t, err)
+				sent += n
+				require.NoError(t, c.SetReadDeadline(time.Now().Add(3*time.Second)))
+				resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+			}
+			t.Logf("sent %d bytes on %d connections", sent, len(conns))
+
+			var doc map[string]any
+			require.NoError(t, json.Unmarshal(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a").Doc, &doc))
+			client := &http.Client{Timeout: 3 * time.Second}
+			req := s.request(t, "http://"+addr, "real-1", time.Now().Unix(), map[string]any{"type": "effect.apply", "effect": doc})
+			resp, err := client.Do(req)
+			require.NoError(t, err, "a real delivery")
+			body, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusAccepted, resp.StatusCode, string(body))
+			assert.Equal(t, []string{"e1:1"}, d.Accepted())
+			resp, err = client.Get("http://" + addr + "/readyz")
+			require.NoError(t, err, "/readyz")
+			_ = resp.Body.Close()
+			assert.Equal(t, http.StatusOK, resp.StatusCode)
+
+			for _, c := range forged { // cut off after the grace, answered or closed
+				require.NoError(t, c.SetReadDeadline(time.Now().Add(6*time.Second)))
+				_, err := io.ReadAll(c)
+				assert.NoError(t, err, "a forged request still open after the body grace")
+			}
+		})
+	}
 }
 
 // TestReceiver_UnsignedBodiesHoldBoundedMemory: concurrent unsigned 10 MiB requests (fresh
-// timestamp, a well-formed wrong signature) are read at most DefaultBodyBudget at a time;
-// the rest are answered 503 unread. The heap grows by about the budget, not by the number
+// timestamp, a well-formed wrong signature) are buffered at most DefaultBodyBudget at a
+// time; the rest are answered 503. The heap grows by about the budget, not by the number
 // of clients times the body (16 clients took 400 MiB before).
 func TestReceiver_UnsignedBodiesHoldBoundedMemory(t *testing.T) {
 	s := newTestSigner(t)
