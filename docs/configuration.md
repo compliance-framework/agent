@@ -402,9 +402,9 @@ What the agent does with them:
   10 MiB is answered 413. At most 64 MiB of bodies are read at once, counted by Content-Length (10 MiB when unknown):
   a delivery that doesn't fit is answered 503 with `Retry-After: 1`, and the API retries it. The listener keeps at most
   256 connections open; further connections wait in the kernel's accept queue until one closes.
-- On SIGINT/SIGTERM, deliveries get 503 and `/readyz` fails at once. In-flight calls finish (up to `apply_timeout`)
-  and their status reports are sent (up to 10s), all within 30s, while the collector runs stop; then the plugins and
-  the listener stop.
+- On SIGINT/SIGTERM, deliveries get 503 and `/readyz` fails at once. In-flight calls and a `Reconcile` in flight
+  finish (up to `apply_timeout`, as before a configuration-change restart) and their status reports are sent (up to
+  10s), all within 30s, while the collector runs stop; then the plugins and the listener stop.
 - One call at a time per effect, the newest generation wins, up to `max_concurrency` calls per plugin; a failed `Apply`
   or `Clear` of a state effect is retried (30s doubling to 1h). Every result is reported to the API.
 - The heartbeat carries `effector.registration_revision` and `effector.held_digest`; the response's delivery keys

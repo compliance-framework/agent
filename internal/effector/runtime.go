@@ -311,7 +311,9 @@ func (r *Runtime) stopPlugin(ctx context.Context, name string) {
 	close(rt.stop)
 	rt.q.Pause()
 	dctx, cancel := context.WithTimeout(ctx, r.drainTimeout(rt.spec.Load()))
-	if !rt.q.Drain(dctx) {
+	drained := rt.q.Drain(dctx)
+	locked := lockGate(dctx, rt.gate) // a Reconcile in flight finishes too
+	if !drained || !locked {
 		r.logger.Warn("Timed out waiting for effector plugin calls to finish", "plugin", name)
 	}
 	cancel()
@@ -320,6 +322,23 @@ func (r *Runtime) stopPlugin(ctx context.Context, name string) {
 	r.pmu.Lock()
 	delete(r.plugins, name)
 	r.pmu.Unlock()
+	if locked {
+		rt.gate.Unlock()
+	}
+}
+
+// lockGate takes a plugin's gate for writing, waiting within ctx for what holds it: a
+// Reconcile in flight (Reconcile takes it for writing), or calls (for reading; a drained
+// queue has none). It reports whether it took it.
+func lockGate(ctx context.Context, gate *sync.RWMutex) bool {
+	for !gate.TryLock() {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	return true
 }
 
 func (r *Runtime) drainTimeout(spec *PluginSpec) time.Duration {

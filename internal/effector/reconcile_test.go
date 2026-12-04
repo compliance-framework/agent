@@ -631,3 +631,42 @@ func TestRuntime_ConfigChangeCallsWhatItMakesActionable(t *testing.T) {
 		r.Shutdown(ctx) // the report never goes through
 	})
 }
+
+// TestRuntime_ReconcileInFlightFinishesBeforeTheKill: a configuration-change restart and
+// Shutdown wait for a Reconcile in flight, as they wait for calls, within the drain timeout:
+// the process isn't killed mid-Reconcile (Y4).
+func TestRuntime_ReconcileInFlightFinishesBeforeTheKill(t *testing.T) {
+	for _, mode := range []string{"restart", "shutdown"} {
+		t.Run(mode, func(t *testing.T) {
+			p := &fakePlugin{}
+			r, l := newTestRuntime(t, p, nil)
+			started := make(chan struct{})
+			var first sync.Once
+			var killedDuring atomic.Bool
+			p.mu.Lock()
+			p.reconcile = func(*proto.ReconcileRequest) *proto.ReconcileResponse {
+				first.Do(func() {
+					proc := l.lastProc()
+					close(started)
+					time.Sleep(200 * time.Millisecond)
+					killedDuring.Store(proc.Exited())
+				})
+				return &proto.ReconcileResponse{}
+			}
+			p.mu.Unlock()
+			done := make(chan struct{})
+			go func() { defer close(done); r.Reconcile(context.Background(), "slack", false) }() // the timer's
+			<-started
+			if mode == "restart" {
+				cfg := testConfig(t)
+				cfg.Plugins["slack"].Config = map[string]string{"token": "t2"}
+				require.NoError(t, r.Apply(t.Context(), cfg))
+				assert.Equal(t, 2, l.Launches())
+			} else {
+				r.Shutdown(t.Context())
+			}
+			<-done
+			assert.False(t, killedDuring.Load(), "the plugin was killed while its Reconcile was in flight")
+		})
+	}
+}

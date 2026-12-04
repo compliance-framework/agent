@@ -95,7 +95,11 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 		rt.changing.Store(true)
 		rt.q.Pause()
 		dctx, cancel := context.WithTimeout(ctx, r.drainTimeout(rt.spec.Load()))
-		if !rt.q.Drain(dctx) {
+		drained := rt.q.Drain(dctx)
+		// A restart also waits for a Reconcile in flight, and keeps the next one out until
+		// the new process is up: killing the process would end it mid-call.
+		locked := restart && lockGate(dctx, rt.gate)
+		if !drained || (restart && !locked) {
 			r.logger.Warn("Timed out waiting for effector plugin calls to finish", "plugin", name)
 		}
 		cancel()
@@ -114,6 +118,9 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 				}
 			}
 			rt.prevManifest.Store(nil)
+			if locked {
+				rt.gate.Unlock()
+			}
 		} else {
 			r.logger.Info("Effector plugin actions changed; validating them", "plugin", name)
 			err = r.sup.UpdateActions(ctx, next)
