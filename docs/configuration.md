@@ -328,7 +328,7 @@ plugins:
         on_clear: resolve         # revert | resolve | none (default: the plugin's default for the effect)
         on_stale: keep            # overrides plugin and defaults
         config:                   # action config, passed with every effect; ${env:NAME} resolved at any depth
-          template: short
+          mention: [platform-oncall]   # message wording (layout, titles) is a rule parameter: see params
         params:                   # optional: the rule action params (the plugin's params_schema for the effect)
           defaults:               # over the schema's defaults; must validate against the schema
             layout: short
