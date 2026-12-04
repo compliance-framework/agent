@@ -19,7 +19,7 @@ func (r *Runtime) startServices(cfg *Config) error {
 		r.receiver = rc
 	}
 	if r.api() != nil {
-		r.goBackground(func() { r.watchStaleness(r.ctx, cfg.StaleAfter) })
+		r.goBackground(func() { r.watchStaleness(r.ctx) })
 	}
 	return nil
 }

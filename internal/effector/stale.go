@@ -12,14 +12,16 @@ const defaultStaleCheckEvery = 30 * time.Second
 // and not stale when one succeeds again. Staleness is logged (and visible as the
 // ccf_effector_api_last_contact_age_seconds metric) but changes no effect: the only
 // on_stale value is keep, because an agent that can't reach the API may still receive its
-// webhooks.
+// webhooks. stale_after (and the check interval derived from it) is read from the current
+// configuration on every check, so a configuration change takes effect without a restart.
 //
 // TODO: add more on_stale behaviours in the future (fail-open, fail-closed)
-func (r *Runtime) watchStaleness(ctx context.Context, staleAfter time.Duration) {
-	every := r.opts.StalenessCheckInterval
-	if every <= 0 {
-		every = min(max(staleAfter/10, time.Second), defaultStaleCheckEvery)
+func (r *Runtime) watchStaleness(ctx context.Context) {
+	cfg := r.cfg.Load()
+	if cfg == nil {
+		return
 	}
+	every := r.staleCheckEvery(cfg.StaleAfter)
 	started := time.Now()
 	ticker := time.NewTicker(every)
 	defer ticker.Stop()
@@ -28,6 +30,15 @@ func (r *Runtime) watchStaleness(ctx context.Context, staleAfter time.Duration) 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+		}
+		cfg := r.cfg.Load()
+		if cfg == nil {
+			return
+		}
+		staleAfter := cfg.StaleAfter
+		if e := r.staleCheckEvery(staleAfter); e != every {
+			every = e
+			ticker.Reset(every)
 		}
 		last := r.LastContact()
 		if last.IsZero() {
@@ -41,4 +52,13 @@ func (r *Runtime) watchStaleness(ctx context.Context, staleAfter time.Duration) 
 			r.logger.Info("API contact restored; agent is no longer stale")
 		}
 	}
+}
+
+// staleCheckEvery is how often staleness is checked for staleAfter: a tenth of it, between
+// a second and defaultStaleCheckEvery, unless Options.StalenessCheckInterval sets it.
+func (r *Runtime) staleCheckEvery(staleAfter time.Duration) time.Duration {
+	if r.opts.StalenessCheckInterval > 0 {
+		return r.opts.StalenessCheckInterval
+	}
+	return min(max(staleAfter/10, time.Second), defaultStaleCheckEvery)
 }

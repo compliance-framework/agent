@@ -388,7 +388,8 @@ What the agent does with them:
 - The heartbeat carries `effector.registration_revision` and `effector.held_digest`; the response's delivery keys
   replace the agent's, and `resync: true` refetches every effect and reconciles.
 - Past `stale_after` without a successful API call the agent is stale: it logs it, and
-  `ccf_effector_api_last_contact_age_seconds` shows it. `on_stale` accepts only `keep`, so effects stay as they are:
+  `ccf_effector_api_last_contact_age_seconds` shows it. A changed `stale_after` applies from the next check (every
+  tenth of it, between 1s and 30s), without a restart. `on_stale` accepts only `keep`, so effects stay as they are:
   the API may still reach the agent, and webhooks are handled as usual. Other `on_stale` behaviours (such as
   `fail-open`, `fail-closed`) are future work and rejected by validation.
 - Remote configuration: `effector` is a locked key, and anything that widens what an effector can do (adding an
