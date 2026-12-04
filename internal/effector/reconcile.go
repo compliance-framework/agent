@@ -25,7 +25,9 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 		return
 	}
 	if wait {
-		rt.gate.Lock()
+		if !waitGate(ctx, rt) {
+			return
+		}
 	} else if !rt.gate.TryLock() {
 		r.logger.Debug("Skipping reconcile: calls in flight", "plugin", plugin)
 		return
@@ -78,6 +80,33 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 		r.produced(e, res)
 		r.report(e, res)
 	}
+}
+
+// waitGate takes rt's gate for a Reconcile, waiting for the calls in flight, unless the
+// plugin is stopped (removed, or the runtime shuts down) or ctx is done first: a removed
+// plugin's call that hasn't returned yet must not hold up startup or a resync. The gate is
+// taken with Lock, so a waiting Reconcile still keeps new calls out; when it gives up, the
+// lock is released as soon as it is acquired.
+func waitGate(ctx context.Context, rt *pluginRT) bool {
+	if rt.gate.TryLock() {
+		return true
+	}
+	locked := make(chan struct{})
+	go func() {
+		rt.gate.Lock()
+		close(locked)
+	}()
+	select {
+	case <-locked:
+		return true
+	case <-rt.stop:
+	case <-ctx.Done():
+	}
+	go func() {
+		<-locked
+		rt.gate.Unlock()
+	}()
+	return false
 }
 
 // maxMessageBytes is the gRPC message cap between the agent and a plugin.

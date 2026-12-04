@@ -800,6 +800,37 @@ func TestRuntime_RemovingAPluginDoesntHangStartupOrAResync(t *testing.T) {
 	})
 }
 
+// TestRuntime_ReconcileDoesntWaitOnARemovedPluginsCalls: a Reconcile waiting for a
+// plugin's calls in flight (startup's, a resync's) gives up when the plugin is removed, as
+// the plugin's queue does (Y5): a call that hasn't returned yet can't hold up the rest.
+func TestRuntime_ReconcileDoesntWaitOnARemovedPluginsCalls(t *testing.T) {
+	p := &fakePlugin{}
+	r := New(Options{Launcher: &fakeLauncher{plugin: p}, Reporter: &recordingReporter{}, SkipListenerForTests: true,
+		DisableReconcileTimers: true, DrainTimeoutOverride: 50 * time.Millisecond})
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	require.NoError(t, r.Apply(t.Context(), y8Config(t, true, nil)))
+	waitUntil(t, "ready", r.Ready)
+	reconciles := countPrefix(p.Calls(), "Reconcile") // startup's, of each plugin
+	rt := r.plugin("slack")
+	rt.gate.RLock() // a call in flight that doesn't return
+	defer rt.gate.RUnlock()
+
+	done := make(chan struct{})
+	go func() { defer close(done); r.Reconcile(t.Context(), "slack", true) }()
+	select {
+	case <-done:
+		t.Fatal("Reconcile didn't wait for the call in flight")
+	case <-time.After(20 * time.Millisecond):
+	}
+	require.NoError(t, r.Apply(t.Context(), y8Config(t, true, func(plugins map[string]*agentconfig.Plugin) { delete(plugins, "slack") })))
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Reconcile still waits on the removed plugin's call")
+	}
+	assert.Equal(t, reconciles, countPrefix(p.Calls(), "Reconcile"), "slack isn't reconciled: %v", p.Calls())
+}
+
 // TestRuntime_ResyncsAreRateLimited: resync requests in quick succession (each heartbeat of
 // a churning held set can ask for one) start at most one resync per interval: the first at
 // once, the rest coalesced into one that starts when the interval has passed (Z4).
