@@ -68,6 +68,10 @@ type pluginRT struct {
 	changing    atomic.Bool // a config change is draining or restarting it
 	stop        chan struct{}
 	specChanged chan struct{} // signalled by setSpec, so the reconcile timer re-reads its interval
+
+	// prevManifest is the manifest from before a config change's restart, while the new
+	// process isn't up: deliveries are still checked against a value_pattern.
+	prevManifest atomic.Pointer[proto.Manifest]
 }
 
 // setSpec replaces the plugin's spec and tells the reconcile timer.
@@ -433,8 +437,13 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	if !ok {
 		return DeliveryOutcome{http.StatusGone, "unknown-action"}
 	}
-	if reason := r.checkTarget(a, e); reason != "" {
+	manifest := r.manifestOf(a.Plugin, rt)
+	if reason := r.checkTargetWith(a, e, manifest); reason != "" {
 		return DeliveryOutcome{http.StatusForbidden, reason}
+	}
+	if manifest == nil {
+		// Never described: the target's value can't be checked. The API retries.
+		return DeliveryOutcome{http.StatusServiceUnavailable, "plugin-unavailable"}
 	}
 	if !rt.changing.Load() && !r.sup.Ready(a.Plugin) {
 		return DeliveryOutcome{http.StatusServiceUnavailable, "plugin-unavailable"}
@@ -465,6 +474,26 @@ const (
 // act outside what its operator wrote. A document with a top-level "effect" member is a
 // mismatch too: a plugin that unwraps it would act on a target nobody checked.
 func (r *Runtime) checkTarget(a *ActionSpec, e *Entry) string {
+	return r.checkTargetWith(a, e, r.manifestOf(a.Plugin, r.plugin(a.Plugin)))
+}
+
+// manifestOf returns the plugin's manifest or, while a configuration change restarts it
+// (rt.prevManifest), the one it had before: the call is checked again against the new one
+// when it runs. nil when the plugin has never been described.
+func (r *Runtime) manifestOf(plugin string, rt *pluginRT) *proto.Manifest {
+	if m := r.sup.Manifest(plugin); m != nil {
+		return m
+	}
+	if rt != nil {
+		return rt.prevManifest.Load()
+	}
+	return nil
+}
+
+// checkTargetWith is checkTarget against manifest. Without a manifest the target's value
+// can't be checked and is allowed: callers that act on it (execFor) need the plugin up, and
+// Accept answers 503 instead.
+func (r *Runtime) checkTargetWith(a *ActionSpec, e *Entry, manifest *proto.Manifest) string {
 	if e.wrapped {
 		return reasonTargetMismatch
 	}
@@ -479,21 +508,16 @@ func (r *Runtime) checkTarget(a *ActionSpec, e *Entry) string {
 	if !a.Allows(t.Identity) {
 		return reasonTargetNotAllowed
 	}
-	if !r.targetValueValid(a, id) {
+	if manifest != nil && !r.targetValueValid(manifest, a, id) {
 		return reasonTargetValueInvalid
 	}
 	return ""
 }
 
-// targetValueValid checks the target's value against the value_pattern of its scheme in the
-// plugin's manifest, anchored as the API matches it. Without a manifest (never described)
-// it can't check and allows it; a scheme the capability doesn't declare, or a pattern that
-// doesn't compile, rejects it.
-func (r *Runtime) targetValueValid(a *ActionSpec, id targets.Identity) bool {
-	manifest := r.sup.Manifest(a.Plugin)
-	if manifest == nil {
-		return true
-	}
+// targetValueValid checks the target's value against the value_pattern of its scheme in
+// manifest, anchored as the API matches it. A scheme the capability doesn't declare, or a
+// pattern that doesn't compile, rejects it.
+func (r *Runtime) targetValueValid(manifest *proto.Manifest, a *ActionSpec, id targets.Identity) bool {
 	for _, ts := range CapabilityFor(manifest, a.Effect).GetTargetSchemes() {
 		if ts.GetName() != id.Scheme {
 			continue

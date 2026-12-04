@@ -99,6 +99,7 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 		var err error
 		if restart {
 			r.logger.Info("Effector plugin source or config changed; restarting it", "plugin", name)
+			rt.prevManifest.Store(r.sup.Manifest(name))
 			r.sup.Stop(name)
 			if err = r.sup.Start(ctx, next); err != nil {
 				r.logger.Error("Effector plugin failed to start with the new configuration; restarting the previous one", "plugin", name, "error", err)
@@ -109,6 +110,7 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 					r.sup.Supervise(old)
 				}
 			}
+			rt.prevManifest.Store(nil)
 		} else {
 			r.logger.Info("Effector plugin actions changed; validating them", "plugin", name)
 			err = r.sup.UpdateActions(ctx, next)

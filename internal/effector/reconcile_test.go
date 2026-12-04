@@ -11,6 +11,7 @@ import (
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
+	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -294,4 +295,58 @@ func TestRuntime_InvalidRuleParamsAreNotReconciled(t *testing.T) {
 	r.Reconcile(t.Context(), "slack", true)
 	require.Len(t, reconciled, 1)
 	assert.Equal(t, float64(2), reconciled[0].GetParams().AsMap()["limit"])
+}
+
+// gatedLauncher is a fakeLauncher whose launches after the first wait for gate to close.
+type gatedLauncher struct {
+	*fakeLauncher
+	gate chan struct{}
+
+	mu sync.Mutex
+	n  int
+}
+
+func (l *gatedLauncher) Launch(ctx context.Context, spec *PluginSpec, lg hclog.Logger) (Plugin, Process, error) {
+	l.mu.Lock()
+	l.n++
+	n := l.n
+	l.mu.Unlock()
+	if n > 1 {
+		<-l.gate
+	}
+	return l.fakeLauncher.Launch(ctx, spec, lg)
+}
+
+// TestRuntime_ConfigChangeRestartChecksTargetValues: while a configuration change restarts a
+// plugin (no manifest from the new process yet), deliveries are still checked against the
+// scheme's value_pattern, with the manifest from before the restart: a value it refuses
+// gets 403 during the restart as after it, and a valid one is queued (202) and applied.
+func TestRuntime_ConfigChangeRestartChecksTargetValues(t *testing.T) {
+	p := &fakePlugin{}
+	rep := &recordingReporter{}
+	l := &gatedLauncher{fakeLauncher: &fakeLauncher{plugin: p}, gate: make(chan struct{})}
+	r := New(Options{Launcher: l, Reporter: rep, RestartBase: 10 * time.Millisecond, CheckInterval: 10 * time.Millisecond,
+		SkipListenerForTests: true, DisableReconcileTimers: true})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	release := sync.OnceFunc(func() { close(l.gate) })
+	t.Cleanup(release) // before Shutdown, which waits for the change
+	waitUntil(t, "ready", r.Ready)
+
+	cfg := testConfig(t)
+	cfg.Plugins["slack"].Config = map[string]string{"token": "t2"} // a restart
+	done := make(chan error, 1)
+	go func() { done <- r.Apply(context.Background(), cfg) }()
+	waitUntil(t, "the restart in progress", func() bool { return r.sup.Manifest("slack") == nil })
+	refused := DeliveryOutcome{http.StatusForbidden, reasonTargetValueInvalid}
+	assert.Equal(t, refused, r.Accept(effectDoc("bad", 1, "activated", "active", "slack-channel:#platform-A.b")))
+	assert.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(effectDoc("ok", 1, "activated", "active", "slack-channel:#platform-a")))
+
+	release()
+	require.NoError(t, <-done)
+	assert.Equal(t, refused, r.Accept(effectDoc("bad2", 1, "activated", "active", "slack-channel:#platform-A.b")))
+	waitUntil(t, "the queued delivery applied", func() bool { return countPrefix(rep.Reports(), "ok:1:applied") == 1 })
+	assert.Zero(t, countPrefix(rep.Reports(), "bad"), "reports = %v", rep.Reports())
+	_, held := r.Store().Get("bad")
+	assert.False(t, held)
 }
