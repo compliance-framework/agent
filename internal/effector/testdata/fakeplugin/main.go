@@ -1,6 +1,9 @@
 // Command fakeplugin is an effector plugin for the runtime's tests. Plugin config:
 //   - crash_marker: a file path. The first Apply exits the process unless the file exists
 //     (it creates it first), so the agent has to restart and replay.
+//   - apply_delay: a Go duration. Apply waits this long before it answers.
+//   - apply_marker: a file path. Apply creates <apply_marker>.started when it begins and
+//     <apply_marker> right before it answers, so a test can see a call in flight and done.
 //
 // Apply answers in-progress and reports applied through the helper right after, to
 // exercise EffectorHelper.ReportStatus. Clear answers applied.
@@ -17,8 +20,10 @@ import (
 )
 
 type plugin struct {
-	helper effector.Helper
-	marker string
+	helper      effector.Helper
+	marker      string
+	applyDelay  time.Duration
+	applyMarker string
 }
 
 func (p *plugin) Describe(context.Context) (*proto.Manifest, error) {
@@ -32,7 +37,16 @@ func (p *plugin) Describe(context.Context) (*proto.Manifest, error) {
 
 func (p *plugin) Configure(_ context.Context, req *proto.ConfigureRequest, helper effector.Helper) (*proto.ConfigureResponse, error) {
 	p.helper = helper
-	p.marker = req.GetConfig().GetFields()["crash_marker"].GetStringValue()
+	fields := req.GetConfig().GetFields()
+	p.marker = fields["crash_marker"].GetStringValue()
+	p.applyMarker = fields["apply_marker"].GetStringValue()
+	if d := fields["apply_delay"].GetStringValue(); d != "" {
+		delay, err := time.ParseDuration(d)
+		if err != nil {
+			return nil, err
+		}
+		p.applyDelay = delay
+	}
 	return &proto.ConfigureResponse{}, nil
 }
 
@@ -46,6 +60,13 @@ func (p *plugin) Apply(_ context.Context, req *proto.EffectRequest) (*proto.Resu
 			_ = os.WriteFile(p.marker, []byte("crashed"), 0o600)
 			os.Exit(1)
 		}
+	}
+	if p.applyMarker != "" {
+		_ = os.WriteFile(p.applyMarker+".started", nil, 0o600)
+	}
+	time.Sleep(p.applyDelay)
+	if p.applyMarker != "" {
+		_ = os.WriteFile(p.applyMarker, nil, 0o600)
 	}
 	var doc struct {
 		ID         string `json:"id"`

@@ -1,17 +1,27 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	effectorrt "github.com/compliance-framework/agent/internal/effector"
 	"github.com/google/uuid"
 )
 
@@ -28,28 +38,42 @@ func buildFakeEffector(t *testing.T) string {
 	return bin
 }
 
-// TestAgent_EffectorPluginEndToEnd runs a local-source effector plugin through the agent:
-// config load, runtime start (registration, fetch, ready), the heartbeat effector block,
-// and shutdown.
-func TestAgent_EffectorPluginEndToEnd(t *testing.T) {
-	bin := buildFakeEffector(t)
-	var mu sync.Mutex
-	var registered, heartbeat map[string]any
-	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// effectorAPI is the part of the API the effector runtime calls, in-process: the agent
+// token, registration (answered with the delivery key it signs with), the effects list
+// (effects), status reports and the heartbeat. Any other call fails the test.
+type effectorAPI struct {
+	*httptest.Server
+	priv ed25519.PrivateKey
+
+	mu         sync.Mutex
+	effects    []map[string]any
+	registered map[string]any
+	heartbeat  map[string]any
+}
+
+func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &effectorAPI{priv: priv, effects: effects}
+	key := fmt.Sprintf(`{"kid":"k1","alg":"Ed25519","public-key":%q,"status":"current"}`, base64.StdEncoding.EncodeToString(pub))
+	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.mu.Lock()
+		defer f.mu.Unlock()
 		switch {
 		case r.URL.Path == "/api/auth/agent/token":
 			_, _ = w.Write([]byte(`{"access_token":"t","token_type":"bearer","expires_in":3600}`))
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/effector"):
-			mu.Lock()
-			_ = json.NewDecoder(r.Body).Decode(&registered)
-			mu.Unlock()
-			_, _ = w.Write([]byte(`{"data":{"revision":7,"delivery-keys":[]}}`))
+			_ = json.NewDecoder(r.Body).Decode(&f.registered)
+			_, _ = w.Write([]byte(`{"data":{"revision":7,"delivery-keys":[` + key + `]}}`))
 		case r.URL.Path == "/api/agent/effects":
-			_, _ = w.Write([]byte(`{"data":[],"meta":{}}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": append([]map[string]any{}, f.effects...), "meta": map[string]any{}})
+		case r.Method == http.MethodPut && strings.HasPrefix(r.URL.Path, "/api/agent/effects/") && strings.HasSuffix(r.URL.Path, "/status"):
+			w.WriteHeader(http.StatusNoContent)
 		case r.URL.Path == "/api/agent/heartbeat":
-			mu.Lock()
-			_ = json.NewDecoder(r.Body).Decode(&heartbeat)
-			mu.Unlock()
+			_ = json.NewDecoder(r.Body).Decode(&f.heartbeat)
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"effector":{"resync":false,"delivery_keys":[]}}`))
 		default:
@@ -57,15 +81,84 @@ func TestAgent_EffectorPluginEndToEnd(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
-	defer api.Close()
+	t.Cleanup(f.Close)
+	return f
+}
 
-	yaml := strings.NewReplacer("API_URL", api.URL, "PLUGIN", bin).Replace(`
+// deliver posts effect to the agent's listener at addr as an effect.apply delivery signed
+// like the API signs it (Standard Webhooks v1a, Ed25519), and returns the status code and
+// the error reason, if any.
+func (f *effectorAPI) deliver(t *testing.T, addr string, effect map[string]any) (int, string) {
+	t.Helper()
+	body, err := json.Marshal(map[string]any{"type": "effect.apply", "effect": effect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, ts := "msg_"+uuid.NewString(), strconv.FormatInt(time.Now().Unix(), 10)
+	sig := ed25519.Sign(f.priv, []byte(id+"."+ts+"."+string(body)))
+	req, err := http.NewRequest(http.MethodPost, "http://"+addr+"/v1/webhook", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set(effectorrt.HeaderWebhookID, id)
+	req.Header.Set(effectorrt.HeaderWebhookTimestamp, ts)
+	req.Header.Set(effectorrt.HeaderWebhookSignature, "v1a,"+base64.StdEncoding.EncodeToString(sig))
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	var answer struct {
+		Error string `json:"error"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&answer)
+	return resp.StatusCode, answer.Error
+}
+
+// readyz returns the status code of the agent listener's /readyz.
+func readyz(t *testing.T, addr string) int {
+	t.Helper()
+	resp, err := http.Get("http://" + addr + "/readyz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode
+}
+
+// notifyEffect is an active effect of the notify-platform action, as the API sends it.
+func notifyEffect(id string) map[string]any {
+	return map[string]any{
+		"id": id, "generation": 1, "transition": "activated", "state": "active",
+		"rule":       map[string]any{"id": "r1", "name": "Rule", "kind": "state"},
+		"action":     map[string]any{"rule-action-id": "ra1", "effector-action": "notify-platform", "effect": "notify"},
+		"target":     map[string]any{"identity": "slack-channel:#platform-a", "scheme": "slack-channel", "value": "#platform-a"},
+		"trigger":    map[string]any{"source": "evidence", "subjects": []any{}},
+		"exceptions": []any{},
+	}
+}
+
+// effectorAgentConfig loads a daemon configuration with one effector plugin, slack (the
+// binary bin, with pluginConfig as its plugin config), that talks to api.
+func effectorAgentConfig(t *testing.T, api *effectorAPI, bin string, pluginConfig map[string]string) *agentConfig {
+	t.Helper()
+	var config strings.Builder
+	for _, k := range slices.Sorted(maps.Keys(pluginConfig)) {
+		fmt.Fprintf(&config, "      %s: %q\n", k, pluginConfig[k])
+	}
+	if config.Len() == 0 {
+		config.WriteString("      {}\n")
+	}
+	yaml := strings.NewReplacer("API_URL", api.URL, "PLUGIN", bin, "CONFIG\n", config.String()).Replace(`
 daemon: true
 api:
   url: API_URL
   auth:
     client_id: 123e4567-e89b-12d3-a456-426614174000
     client_secret: s
+agent_evidence:
+  enabled: false
 effector:
   listen: 127.0.0.1:0
   public_url: https://agent.example.test
@@ -73,6 +166,8 @@ plugins:
   slack:
     type: effector
     source: PLUGIN
+    config:
+CONFIG
     actions:
       notify-platform:
         effect: notify
@@ -84,26 +179,57 @@ plugins:
 	if err != nil {
 		t.Fatal(err)
 	}
+	return rt
+}
+
+// startEffectorAgent starts the effector runtime for config, as Run does, and waits until
+// it is ready. The runtime is shut down when the test ends.
+func startEffectorAgent(t *testing.T, config *agentConfig) *AgentRunner {
+	t.Helper()
 	ar := NewAgentRunner(WithInstanceID(uuid.New()))
-	ar.UpdateConfig(rt)
+	ar.UpdateConfig(config)
 	if err := ar.DownloadPlugins(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if err := ar.applyEffectors(t.Context(), rt); err != nil {
+	if err := ar.applyEffectors(t.Context(), config); err != nil {
 		t.Fatal(err)
 	}
-	defer ar.shutdownEffectors()
-	effectors := ar.effectorRuntime()
+	t.Cleanup(ar.shutdownEffectors)
+	waitEffectorsReady(t, ar)
+	return ar
+}
+
+func waitEffectorsReady(t *testing.T, ar *AgentRunner) {
+	t.Helper()
+	waitFor(t, "the effector runtime to be ready", func() bool {
+		effectors := ar.effectorRuntime()
+		return effectors != nil && effectors.Ready()
+	})
+}
+
+// waitFor polls cond for up to 10s.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
-	for !effectors.Ready() {
+	for !cond() {
 		if time.Now().After(deadline) {
-			t.Fatal("effector runtime not ready")
+			t.Fatalf("timed out waiting for %s", what)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	mu.Lock()
-	reg, _ := json.Marshal(registered)
-	mu.Unlock()
+}
+
+// TestAgent_EffectorPluginEndToEnd runs a local-source effector plugin through the agent:
+// config load, runtime start (registration, fetch, ready), the heartbeat effector block,
+// and shutdown.
+func TestAgent_EffectorPluginEndToEnd(t *testing.T) {
+	bin := buildFakeEffector(t)
+	api := newEffectorAPI(t)
+	rt := effectorAgentConfig(t, api, bin, nil)
+	ar := startEffectorAgent(t, rt)
+	api.mu.Lock()
+	reg, _ := json.Marshal(api.registered)
+	api.mu.Unlock()
 	if !strings.Contains(string(reg), `"plugins":[{"digest":"sha256:`) || !strings.Contains(string(reg), `"name":"slack","version":"0.0.1"`) {
 		t.Fatalf("registration = %s", reg)
 	}
@@ -116,11 +242,43 @@ plugins:
 	if err := ar.SendHeartbeat(context.Background(), ar.instanceID); err != nil {
 		t.Fatal(err)
 	}
-	mu.Lock()
-	block, _ := heartbeat["effector"].(map[string]any)
-	mu.Unlock()
+	api.mu.Lock()
+	block, _ := api.heartbeat["effector"].(map[string]any)
+	api.mu.Unlock()
 	if block["registration_revision"] != float64(7) || !strings.HasPrefix(block["held_digest"].(string), "sha256:") {
 		t.Fatalf("heartbeat effector block = %v", block)
+	}
+}
+
+// TestApplyEffectors_DrainOutlivesCancelledContext: the reconciler cancels Run's context
+// when another configuration change is pending. A plugin restarting for a configuration
+// change still waits for its in-flight call (up to the plugin's own timeout) instead of
+// killing it when that context is cancelled.
+func TestApplyEffectors_DrainOutlivesCancelledContext(t *testing.T) {
+	bin := buildFakeEffector(t)
+	api := newEffectorAPI(t)
+	marker := filepath.Join(t.TempDir(), "applied")
+	ar := startEffectorAgent(t, effectorAgentConfig(t, api, bin, map[string]string{"apply_delay": "2s", "apply_marker": marker}))
+	addr := ar.effectorRuntime().ListenAddr()
+
+	if code, reason := api.deliver(t, addr, notifyEffect("e1")); code != http.StatusAccepted {
+		t.Fatalf("delivery = %d %s, want 202", code, reason)
+	}
+	waitFor(t, "the call to start", func() bool {
+		_, err := os.Stat(marker + ".started")
+		return err == nil
+	})
+
+	// The plugin config changes, so the plugin restarts once its call has finished; the
+	// context is cancelled while that drain waits.
+	changed := effectorAgentConfig(t, api, bin, map[string]string{"apply_delay": "2s", "apply_marker": marker, "revision": "2"})
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	if err := ar.applyEffectors(ctx, changed); err != nil {
+		t.Fatalf("apply the changed configuration: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatal("the plugin was restarted before its in-flight call finished")
 	}
 }
 

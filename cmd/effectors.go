@@ -24,14 +24,20 @@ func (ar *AgentRunner) effectorRuntime() *effectorrt.Runtime {
 
 // applyEffectors starts the effector runtime for config's effector plugins, or applies the
 // configuration to the running one. A configuration without effector plugins stops it.
+//
+// ctx bounds resolving the plugin sources only. The reconciler cancels Run's context when
+// another configuration change is pending; starting, changing or stopping the runtime gets
+// a context without that cancellation, so a plugin restart still lets in-flight calls
+// finish (Apply and Shutdown bound their waits with the plugins' own timeouts).
 func (ar *AgentRunner) applyEffectors(ctx context.Context, config *agentConfig) error {
 	plugins := config.effectorPlugins()
 	ar.effectorsMu.Lock()
 	defer ar.effectorsMu.Unlock()
+	runtimeCtx := context.WithoutCancel(ctx)
 	if len(plugins) == 0 {
 		if ar.effectors != nil && ar.effectors.Running() {
 			ar.getLogger().Info("No effector plugins enabled; stopping the effector runtime")
-			ar.effectors.Shutdown(ctx)
+			ar.effectors.Shutdown(runtimeCtx)
 		}
 		return nil
 	}
@@ -47,7 +53,7 @@ func (ar *AgentRunner) applyEffectors(ctx context.Context, config *agentConfig) 
 			InstanceID: ar.instanceID,
 		})
 	}
-	return ar.effectors.Apply(ctx, cfg)
+	return ar.effectors.Apply(runtimeCtx, cfg)
 }
 
 // effectorConfig builds the runtime config, resolving each plugin source to its binary
