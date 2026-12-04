@@ -378,11 +378,16 @@ What the agent does with them:
   `/readyz` answers 200.
 - The listener serves `POST /v1/webhook` (signed deliveries; 202 queued, 409 older generation, 410 unknown action, 403
   target refused: outside the action's allowlist, not matching its scheme's value pattern, or an effect document with
-  a top-level `effect` member in any letter case, 401 bad signature or timestamp, 503 while starting without keys, before the plugin
-  has started, while it restarts after a crash or a failed ping, or while shutting down), `GET /healthz`,
-  `GET /readyz` and `GET /metrics` (Prometheus, `ccf_effector_*`). During a configuration-change restart a delivery
-  is answered 202 and queued: its target is checked against the plugin's previous manifest, and again against the
-  new one before it is applied.
+  a top-level `effect` member in any letter case, 401 bad signature or timestamp, 503 while starting without keys,
+  before the plugin has started, while it restarts after a crash or a failed ping, or while shutting down),
+  `GET /healthz`, `GET /readyz` and `GET /metrics` (Prometheus, `ccf_effector_*`). During a configuration-change
+  restart a delivery is answered 202 and queued: its target is checked against the plugin's previous manifest, and
+  again against the new one before it is applied.
+- Request limits: the listener's request headers are capped at 16 KiB, and a bigger request is answered 431 before it
+  is read. A `webhook-signature` header with more than 4 signatures is answered 401 without checking any; the API
+  sends one. The API retries neither: on a 401 it marks the agent's effector failing until a delivery succeeds, and it
+  logs a 431. Either way the agent doesn't hold that generation, so the held digests differ and the next heartbeat's
+  resync fetches it. A proxy in front of the listener must keep a delivery's headers under the cap.
 - On SIGINT/SIGTERM, deliveries get 503 and `/readyz` fails at once. In-flight calls finish (up to `apply_timeout`)
   and their status reports are sent (up to 10s), all within 30s, while the collector runs stop; then the plugins and
   the listener stop.
