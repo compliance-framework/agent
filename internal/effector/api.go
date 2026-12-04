@@ -293,14 +293,14 @@ func (r *Runtime) enqueueBehind(entries []*Entry) {
 	}
 }
 
-// startupSync registers (retrying) and fetches every effect (retrying), then queues what's
-// behind (startup steps 2-4).
+// startupSync registers (through the registration worker, which retries) and fetches every
+// effect (retrying), then queues what's behind (startup steps 2-4).
 func (r *Runtime) startupSync(ctx context.Context) bool {
 	if r.api() == nil {
 		r.fetched.Store(true)
 		return ctx.Err() == nil
 	}
-	if !r.retry(ctx, "registration", r.Register) {
+	if !r.waitRegistered(ctx, r.requestRegistration(nil)) {
 		return false
 	}
 	var fetched []*Entry

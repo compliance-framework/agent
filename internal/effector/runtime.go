@@ -103,6 +103,7 @@ type Runtime struct {
 	started  atomic.Bool
 	apiState apiState
 
+	reg         *registrar // the registration worker's requests
 	ready       atomic.Bool
 	fetched     atomic.Bool // the startup fetch finished (or there is no API)
 	closing     atomic.Bool
@@ -134,6 +135,7 @@ func New(opts Options) *Runtime {
 		store:    NewStore(),
 		plugins:  map[string]*pluginRT{},
 		verifier: &Verifier{},
+		reg:      newRegistrar(),
 	}
 	if opts.Reporter == nil && opts.API != nil {
 		r.opts.Reporter = apiReporter{r: r}
@@ -229,6 +231,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 		return err
 	}
 	r.started.Store(true)
+	r.goBackground(func() { r.registrationWorker(r.ctx) })
 	r.goBackground(func() { r.bootstrap(r.ctx) })
 	return nil
 }

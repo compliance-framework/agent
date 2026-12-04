@@ -38,7 +38,8 @@ func (r *Runtime) stopServices(ctx context.Context) {
 // (plugin-runtime.md#configuration-changes). For each plugin whose source, config or
 // actions changed: stop starting calls for it (deliveries are queued), let in-flight calls
 // finish up to their timeout, restart it if its source or config changed (otherwise only
-// run ValidateAction), then re-register and resume: process the queue, then Reconcile.
+// run ValidateAction), then resume (process the queue) and ask the registration worker to
+// re-register, which then reconciles them.
 // Plugins that didn't change aren't touched; effects in memory are kept.
 //
 // On an error the runtime keeps running with what could be applied (a plugin that failed
@@ -135,24 +136,7 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 		}
 	}
 	if reregister {
-		r.reregister(touched)
+		r.requestRegistration(touched)
 	}
 	return errors.Join(errs...)
-}
-
-// reregister registers the new action set in the background, then reconciles the plugins
-// that changed.
-func (r *Runtime) reregister(touched []string) {
-	r.goBackground(func() {
-		ctx := r.ctx
-		if r.api() != nil && !r.retry(ctx, "re-registration", r.Register) {
-			return
-		}
-		for _, name := range touched {
-			if rt := r.plugin(name); rt != nil {
-				rt.q.WaitIdle(ctx)
-				r.Reconcile(ctx, name, true)
-			}
-		}
-	})
 }
