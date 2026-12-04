@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"sync/atomic"
 	"time"
@@ -64,8 +65,10 @@ type apiReporter struct {
 }
 
 // Report sends one result once; the runtime's outbox retries failures. A 409 (the API has a
-// higher generation) and a 404 (the effect is gone) yield ErrStaleReport, any other 4xx but
-// 429 ErrReportRejected.
+// higher generation) and a 404 (the effect is gone) yield ErrStaleReport; a 400, 422 or any
+// other 4xx the same report can never get past yields ErrReportRejected. 401 and 403 (an
+// invalid or expired token, an inactive agent, a revoked or expired key) and 429 are
+// transient: once the agent's credentials work again the API takes the report.
 func (rep apiReporter) Report(ctx context.Context, effectID string, generation int64, res *proto.Result) error {
 	client := rep.r.api()
 	if client == nil {
@@ -83,11 +86,17 @@ func (rep apiReporter) Report(ctx context.Context, effectID string, generation i
 		return fmt.Errorf("%w: %w", ErrStaleReport, err)
 	}
 	var apiErr *sdk.APIStatusError
-	if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && apiErr.StatusCode != 429 {
+	if errors.As(err, &apiErr) && apiErr.StatusCode >= 400 && apiErr.StatusCode < 500 && !transientReportStatus(apiErr.StatusCode) {
 		rep.r.Contacted()
 		return fmt.Errorf("%w: %w", ErrReportRejected, err)
 	}
 	return err
+}
+
+// transientReportStatus reports whether a 4xx answer to a status report is retried: the
+// report itself is fine, the agent's credentials (401, 403) or rate (429) are not.
+func transientReportStatus(code int) bool {
+	return code == http.StatusUnauthorized || code == http.StatusForbidden || code == http.StatusTooManyRequests
 }
 
 // StatusReport converts a plugin Result into the status route's body. Empty links keep the

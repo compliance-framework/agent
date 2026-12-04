@@ -364,8 +364,9 @@ func TestRuntime_ResyncDuringShutdown(t *testing.T) {
 // TestOutbox_APIAnswers: what the outbox does with each answer of the API's status route
 // (through the sdk client): a report the API can never take (400, 422) is dropped without
 // holding up other effects; 404 and 409 mean the API is done with that generation (404 drops
-// the effect, 409 drops it when the status is final); 429, 5xx and network errors are
-// retried with backoff until the API takes the report.
+// the effect, 409 drops it when the status is final); 401 and 403 (token, inactive agent,
+// revoked or expired key), 429, 5xx and network errors are retried with backoff until the
+// API takes the report.
 func TestOutbox_APIAnswers(t *testing.T) {
 	const (
 		dropped = "dropped"
@@ -384,6 +385,9 @@ func TestOutbox_APIAnswers(t *testing.T) {
 		{"404", []int{http.StatusNotFound}, "activated", "active", dropped, false},
 		{"409 not final", []int{http.StatusConflict}, "activated", "active", dropped, true},
 		{"409 final", []int{http.StatusConflict}, "finished", "finished", dropped, false},
+		// The sdk refreshes the token once on a 401 and repeats the request.
+		{"401", []int{http.StatusUnauthorized, http.StatusUnauthorized}, "activated", "active", retried, true},
+		{"403", []int{http.StatusForbidden}, "activated", "active", retried, true},
 		{"429", []int{http.StatusTooManyRequests, http.StatusTooManyRequests}, "activated", "active", retried, true},
 		{"500", []int{http.StatusInternalServerError}, "activated", "active", retried, true},
 		{"503", []int{http.StatusServiceUnavailable, http.StatusServiceUnavailable}, "activated", "active", retried, true},

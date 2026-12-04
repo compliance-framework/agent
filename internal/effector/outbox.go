@@ -21,7 +21,7 @@ const (
 )
 
 // ErrReportRejected is returned (wrapped) by a Reporter when the API rejected a report for
-// good (a 4xx other than 404, 409 and 429): retrying the same report can't succeed.
+// good (a 4xx other than 401, 403, 404, 409 and 429): retrying the same report can't succeed.
 var ErrReportRejected = errors.New("effector: status report rejected")
 
 // pendingReport is a result waiting to be sent for one generation of an effect.
@@ -37,8 +37,9 @@ type pendingReport struct {
 //   - a report waiting to be sent is replaced by a later one (a later generation, or a later
 //     report for the same generation); refs and links of the replaced one are carried over,
 //     so the API ends up with what sending both would have given it;
-//   - a report that fails is retried with backoff until the API accepts it or answers 409
-//     or 404, independently of the plugin call that produced it;
+//   - a report that fails (a network error, 401, 403, 429 or 5xx) is retried with backoff
+//     until the API accepts it, answers 409 or 404, or rejects it for good (400, 422),
+//     independently of the plugin call that produced it;
 //   - once accepted, the report is merged into the held entry's applied block, and a final
 //     status drops the effect.
 type outbox struct {
