@@ -19,6 +19,8 @@ const (
 	MethodApply     = "Apply"
 	MethodClear     = "Clear"
 	MethodReconcile = "Reconcile"
+	// MethodListEffects is EffectorHelper.ListEffects, the plugin's call into the agent.
+	MethodListEffects = "ListEffects"
 )
 
 // Entry is one effect the agent holds: the latest generation it received, as the effect

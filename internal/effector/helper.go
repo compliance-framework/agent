@@ -44,6 +44,9 @@ func (h *helper) ListEffects(_ context.Context, req *proto.ListEffectsRequest) (
 		}
 		out.Effects = append(out.Effects, er)
 	}
+	if h.r.tooLarge(h.plugin, MethodListEffects, out, len(out.Effects)) {
+		return nil, status.Errorf(codes.ResourceExhausted, "the %d effects held for this plugin are over the %d-byte message cap", len(out.Effects), h.r.maxMessageBytes())
+	}
 	return out, nil
 }
 

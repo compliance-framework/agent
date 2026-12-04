@@ -17,6 +17,7 @@ type Metrics struct {
 	calls       *prometheus.CounterVec
 	callLatency *prometheus.HistogramVec
 	restarts    *prometheus.CounterVec
+	tooLarge    *prometheus.CounterVec
 }
 
 // heldCollector exports ccf_effector_effects_held, counted when the metrics are scraped
@@ -61,6 +62,10 @@ func NewMetrics(lastContact func() time.Time, held func() map[string]int) *Metri
 			Name: "ccf_effector_plugin_restarts_total",
 			Help: "Effector plugin restarts after a crash or a failed ping.",
 		}, []string{"plugin"}),
+		tooLarge: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "ccf_effector_messages_too_large_total",
+			Help: "Reconcile requests and ListEffects answers not sent because they are over the gRPC message cap, by plugin and method.",
+		}, []string{"plugin", "method"}),
 	}
 	since := prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "ccf_effector_api_last_contact_age_seconds",
@@ -76,7 +81,7 @@ func NewMetrics(lastContact func() time.Time, held func() map[string]int) *Metri
 		desc: prometheus.NewDesc("ccf_effector_effects_held", "Effects held in memory, by plugin.", []string{"plugin"}, nil),
 		held: held,
 	}
-	m.Registry.MustRegister(m.deliveries, m.rejected, m.calls, m.callLatency, heldEffects, m.restarts, since,
+	m.Registry.MustRegister(m.deliveries, m.rejected, m.calls, m.callLatency, heldEffects, m.restarts, m.tooLarge, since,
 		collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	return m
 }
@@ -97,6 +102,12 @@ func (m *Metrics) call(plugin, method, result string, d time.Duration) {
 	if m != nil {
 		m.calls.WithLabelValues(plugin, method, result).Inc()
 		m.callLatency.WithLabelValues(plugin, method).Observe(d.Seconds())
+	}
+}
+
+func (m *Metrics) messageTooLarge(plugin, method string) {
+	if m != nil {
+		m.tooLarge.WithLabelValues(plugin, method).Inc()
 	}
 }
 

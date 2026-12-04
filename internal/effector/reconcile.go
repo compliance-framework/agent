@@ -1,6 +1,7 @@
 package effector
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"time"
@@ -9,6 +10,7 @@ import (
 	"github.com/compliance-framework/agent/effector/proto"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	gproto "google.golang.org/protobuf/proto"
 )
 
 // Reconcile calls the plugin's Reconcile with every effect it holds and reports the
@@ -47,6 +49,9 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 		req.Effects = append(req.Effects, er)
 		byID[e.ID()] = e
 	}
+	if r.tooLarge(plugin, MethodReconcile, req, len(req.Effects)) {
+		return
+	}
 	timeout := spec.ReconcileTimeout
 	if r.opts.ReconcileTimeoutOverride > 0 {
 		timeout = r.opts.ReconcileTimeoutOverride
@@ -73,6 +78,27 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 		r.produced(e, res)
 		r.report(e, res)
 	}
+}
+
+// maxMessageBytes is the gRPC message cap between the agent and a plugin.
+func (r *Runtime) maxMessageBytes() int {
+	return cmp.Or(r.opts.MaxMessageBytesOverride, ef.MaxMessageBytes)
+}
+
+// tooLarge reports whether msg, carrying n effects for plugin's method, is over the gRPC
+// message cap; if so it logs an error with its size and the cap and counts it
+// (ccf_effector_messages_too_large_total). Reconcile and ListEffects carry every effect the
+// plugin holds in one message: over the cap gRPC refuses to send it, so the agent checks
+// first and makes the failure its own, and loud.
+func (r *Runtime) tooLarge(plugin, method string, msg gproto.Message, n int) bool {
+	size, limit := gproto.Size(msg), r.maxMessageBytes()
+	if size <= limit {
+		return false
+	}
+	r.logger.Error("Not sent: the effects the plugin holds are over the gRPC message cap", "plugin", plugin,
+		"method", method, "effects", n, "bytes", size, "cap", limit)
+	r.metrics.messageTooLarge(plugin, method)
+	return true
 }
 
 // reconcileTimer runs Reconcile every reconcile_interval once the runtime is ready, until

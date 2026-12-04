@@ -1,6 +1,8 @@
 package effector
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -8,13 +10,19 @@ import (
 	"net/http/httptest"
 	"runtime"
 	"strconv"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/compliance-framework/agent/effector/proto"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
+	"github.com/hashicorp/go-hclog"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // TestRuntime_Metrics: deliveries, rejections, plugin calls, held effects, restarts and the
@@ -149,4 +157,59 @@ func TestRuntime_AcceptDoesNotWalkTheHeldSet(t *testing.T) {
 
 	held := r.heldCounts()
 	assert.Equal(t, map[string]int{"slack": next}, held, "the gauge counts every held effect on scrape")
+}
+
+// lockedBuffer is a bytes.Buffer safe for a logger writing from other goroutines.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// TestRuntime_OversizedReconcileAndListEffectsAreLoud: a Reconcile request or ListEffects
+// answer over the gRPC message cap (lowered here) isn't sent: the agent logs an error with
+// its size and the cap and counts it in ccf_effector_messages_too_large_total, and
+// ListEffects answers ResourceExhausted (Y12).
+func TestRuntime_OversizedReconcileAndListEffectsAreLoud(t *testing.T) {
+	var logs lockedBuffer
+	p := &fakePlugin{}
+	r := New(Options{
+		Logger:   hclog.New(&hclog.LoggerOptions{Output: &logs, Level: hclog.Error, JSONFormat: true}),
+		Launcher: &fakeLauncher{plugin: p}, Reporter: &recordingReporter{},
+		SkipListenerForTests: true, DisableReconcileTimers: true, MaxMessageBytesOverride: 4 << 10,
+	})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	waitUntil(t, "ready", r.Ready)
+	require.Equal(t, 1, countPrefix(p.Calls(), "Reconcile"), "startup's, under the cap")
+	for i := range 20 {
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e"+strconv.Itoa(i), 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	}
+	waitUntil(t, "applied", func() bool { return countPrefix(p.Calls(), "Apply:") == 20 })
+
+	r.Reconcile(t.Context(), "slack", true)
+	assert.Equal(t, 1, countPrefix(p.Calls(), "Reconcile"), "not sent")
+	assert.Equal(t, 1.0, testutil.ToFloat64(r.metrics.tooLarge.WithLabelValues("slack", MethodReconcile)))
+	var logged map[string]any
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimSpace(logs.String())), &logged), logs.String())
+	assert.Equal(t, "error", logged["@level"])
+	assert.Equal(t, MethodReconcile, logged["method"])
+	assert.EqualValues(t, 20, logged["effects"])
+	assert.EqualValues(t, 4<<10, logged["cap"])
+	assert.Greater(t, logged["bytes"], float64(4<<10))
+
+	_, err := r.helperFor("slack").ListEffects(t.Context(), &proto.ListEffectsRequest{})
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+	assert.Equal(t, 1.0, testutil.ToFloat64(r.metrics.tooLarge.WithLabelValues("slack", MethodListEffects)))
 }

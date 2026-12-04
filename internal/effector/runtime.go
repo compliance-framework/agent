@@ -58,6 +58,9 @@ type Options struct {
 	StalenessCheckInterval   time.Duration
 	// SkipListenerForTests runs without the HTTP listener.
 	SkipListenerForTests bool
+	// MaxMessageBytesOverride replaces the gRPC message cap (effector.MaxMessageBytes) the
+	// runtime checks a Reconcile request and a ListEffects answer against.
+	MaxMessageBytesOverride int
 }
 
 // pluginRT is the runtime state of one plugin: its spec, call queue and reconcile gate.

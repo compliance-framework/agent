@@ -380,6 +380,11 @@ What the agent does with them:
   effect, apply or clear what the API has no status for at the current generation, `Reconcile` each plugin, then
   `/readyz` answers 200. A fetch (at startup or a resync) gives each page of the effects list 2 minutes, and the
   whole list up to an hour; a page that times out fails the fetch, which is retried from the first page.
+- `Reconcile` and the helper's `ListEffects` carry every effect a plugin holds in one gRPC message, capped at 256 MiB
+  (`effector.MaxMessageBytes`; about 9,000 effects of 30 KB). Over the cap the agent doesn't send it: it logs an error
+  with the size and the cap and counts `ccf_effector_messages_too_large_total{plugin,method}`. That plugin isn't
+  reconciled, and its `ListEffects` answers `ResourceExhausted`, until what it holds fits again; deliveries, `Apply`
+  and `Clear` go on, and `/readyz` still answers 200. Alert on the counter.
 - The listener serves `POST /v1/webhook` (signed deliveries; 202 queued, 409 older generation, 410 unknown action, 403
   effect refused: an `action.effect` other than the action's `effect` (`effect-mismatch`), a `rule.kind` outside the
   action's `rule_kinds` or, without them, the kinds the plugin declares for the effect (`rule-kind-not-allowed`), a

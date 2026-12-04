@@ -64,7 +64,9 @@ const (
 
 // MaxMessageBytes bounds one gRPC message between the agent and an effector plugin, in
 // both directions. Reconcile and ListEffects carry every effect a plugin holds, each with
-// its subject documents, so gRPC's 4 MiB default is too small.
+// its subject documents, so gRPC's 4 MiB default is too small. Over it the agent doesn't
+// send a Reconcile (it logs an error and counts it), and ListEffects answers
+// ResourceExhausted.
 const MaxMessageBytes = 256 << 20
 
 // Effector is what an effector plugin implements. Every call carries the agent's deadline
