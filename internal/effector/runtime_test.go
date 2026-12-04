@@ -4,9 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"sync"
 	"testing"
 	"time"
 
+	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,6 +76,52 @@ func TestRuntime_AcceptOutcomes(t *testing.T) {
 	r.Shutdown(t.Context())
 	assert.Equal(t, DeliveryOutcome{http.StatusServiceUnavailable, "shutting-down"}, r.Accept(effectDoc("e7", 1, "activated", "active", "slack-channel:#platform-a")))
 	assert.False(t, r.Ready())
+}
+
+// TestRuntime_StopAcceptingDuringConfigChange: StopAccepting takes effect at once, even
+// while a configuration change holds the runtime waiting for a plugin's call to finish, so
+// a shutdown refuses deliveries (503) and fails /readyz before that wait is over.
+func TestRuntime_StopAcceptingDuringConfigChange(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	p := &fakePlugin{apply: func(context.Context, map[string]any) (*proto.Result, error) {
+		once.Do(func() { close(started) })
+		<-release
+		return &proto.Result{Status: ef.StatusApplied}, nil
+	}}
+	r, _ := newTestRuntime(t, p, nil)
+	releaseCall := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(releaseCall) // before the runtime's Shutdown, if the test fails
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the call never started")
+	}
+
+	// A plugin config change: the runtime waits for e1's call before restarting the plugin.
+	block, plugins := testPluginConfig()
+	plugins["slack"].Config = map[string]string{"token": "rotated"}
+	restarted, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	changed := make(chan error, 1)
+	go func() { changed <- r.Apply(context.Background(), restarted) }()
+	waitUntil(t, "the change to wait for the call", func() bool { return r.plugin("slack").changing.Load() })
+
+	stopped := make(chan struct{})
+	go func() {
+		r.StopAccepting()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(time.Second):
+		t.Fatal("StopAccepting waited for the configuration change")
+	}
+	assert.False(t, r.Ready())
+	assert.Equal(t, DeliveryOutcome{http.StatusServiceUnavailable, "shutting-down"}, r.Accept(effectDoc("e2", 1, "activated", "active", "slack-channel:#platform-b")))
+	releaseCall()
+	require.NoError(t, <-changed)
 }
 
 // TestRuntime_ValuePatternAnchored: a value_pattern written without anchors still has to

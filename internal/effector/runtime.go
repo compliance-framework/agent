@@ -331,6 +331,15 @@ func (r *Runtime) stopAllLocked(ctx context.Context) {
 	wg.Wait()
 }
 
+// StopAccepting is the first step of a shutdown, for a caller that drains other work before
+// or alongside Shutdown: from now on deliveries get 503, /readyz fails and no new
+// background work starts (resyncs, replays, reconciles). Calls already queued or in flight
+// are left to Shutdown. It doesn't wait for a configuration change in progress.
+func (r *Runtime) StopAccepting() {
+	r.setClosing(true)
+	r.ready.Store(false)
+}
+
 // Shutdown stops accepting deliveries (503, /readyz fails), lets in-flight calls finish up
 // to their timeout, then stops the plugins and the listener.
 func (r *Runtime) Shutdown(ctx context.Context) {

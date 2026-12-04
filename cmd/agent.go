@@ -1162,6 +1162,9 @@ func (ar *AgentRunner) runDaemon(ctx context.Context) error {
 	select {
 	case sig := <-sigs:
 		logger.Info("received signal to terminate plugins and exit", "signal", sig)
+		// Effector deliveries stop now (503, /readyz fails); the effectors drain while the
+		// crons stop.
+		effectorsStopped := ar.beginShutdownEffectors()
 		logger.Debug("Stopping crons")
 		agentCronStopCtx := agentCron.Stop()
 		heartbeatCronStopCtx := heartbeatCron.Stop()
@@ -1170,7 +1173,7 @@ func (ar *AgentRunner) runDaemon(ctx context.Context) error {
 			logger.Warn("Timed out waiting for cron jobs to stop before plugin cleanup", "timeout", daemonCronStopTimeout)
 		}
 		logger.Debug("Shutting down plugins")
-		ar.shutdownEffectors()
+		effectorsStopped()
 		ar.closePluginClients()
 		logger.Debug("Exiting")
 		ar.exitProcess(0)
@@ -1185,10 +1188,11 @@ func (ar *AgentRunner) runDaemon(ctx context.Context) error {
 		if sig != nil {
 			// A SIGINT/SIGTERM during the reload drain is not lost: it keeps its 30s (R33).
 			logger.Info("received signal during the reload drain; terminating plugins and exiting", "signal", sig)
+			effectorsStopped := ar.beginShutdownEffectors()
 			if !waitForCronStop(daemonCronStopTimeout, agentCronStopCtx, heartbeatCronStopCtx, agentEvidenceCronStopCtx) {
 				logger.Warn("Timed out waiting for cron jobs to stop before plugin cleanup", "timeout", daemonCronStopTimeout)
 			}
-			ar.shutdownEffectors()
+			effectorsStopped()
 			ar.closePluginClients()
 			logger.Debug("Exiting")
 			ar.exitProcess(0)

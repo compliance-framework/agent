@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -293,4 +294,112 @@ func TestApplyEffectors_CollectorOnlyStartsNothing(t *testing.T) {
 	if ar.effectorRuntime() != nil {
 		t.Fatal("an effector runtime was created for a collector-only configuration")
 	}
+}
+
+// effectorDaemon is runDaemon with a ready effector runtime, a fake signal and a collector
+// run that blocks until the test ends, so the cron wait at shutdown lasts
+// daemonCronStopTimeout (2s here).
+type effectorDaemon struct {
+	ar     *AgentRunner
+	api    *effectorAPI
+	addr   string
+	sigs   chan<- os.Signal
+	exited chan int
+	done   chan error
+	cancel context.CancelFunc
+}
+
+func startEffectorDaemon(t *testing.T) *effectorDaemon {
+	t.Helper()
+	oldStop := daemonCronStopTimeout
+	daemonCronStopTimeout = 2 * time.Second
+	t.Cleanup(func() { daemonCronStopTimeout = oldStop })
+
+	api := newEffectorAPI(t)
+	ar := startEffectorAgent(t, effectorAgentConfig(t, api, buildFakeEffector(t), nil))
+	schedule := "@every 1s"
+	ar.getConfig().Plugins["slow"] = &agentPlugin{Source: "/tmp/slow", Schedule: &schedule}
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	ar.runPluginFunc = func(context.Context, string, *agentPlugin) error {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return nil
+	}
+	sigCh := make(chan chan<- os.Signal, 1)
+	ar.notifySignals = func(c chan<- os.Signal) { sigCh <- c }
+	d := &effectorDaemon{ar: ar, api: api, addr: ar.effectorRuntime().ListenAddr(), exited: make(chan int, 1), done: make(chan error, 1)}
+	ar.exitFunc = func(code int) { d.exited <- code }
+	ctx, cancel := context.WithCancel(context.Background())
+	d.cancel = cancel
+	t.Cleanup(cancel)
+	go func() { d.done <- ar.runDaemon(ctx) }()
+	d.sigs = <-sigCh
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the collector run never started")
+	}
+	if code := readyz(t, d.addr); code != http.StatusOK {
+		t.Fatalf("/readyz = %d before the signal, want 200", code)
+	}
+	return d
+}
+
+// assertStopsAcceptingThenExits: right after the signal, while the crons are still stopping,
+// /readyz fails and a delivery gets 503; then the agent exits with the runtime stopped.
+func (d *effectorDaemon) assertStopsAcceptingThenExits(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for readyz(t, d.addr) == http.StatusOK {
+		if time.Now().After(deadline) {
+			t.Fatal("/readyz still answers 200 after the signal")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if code, reason := d.api.deliver(t, d.addr, notifyEffect("e1")); code != http.StatusServiceUnavailable || reason != "shutting-down" {
+		t.Fatalf("delivery after the signal = %d %s, want 503 shutting-down", code, reason)
+	}
+	select {
+	case <-d.exited:
+		t.Fatal("exited before the checks: the cron wait didn't block")
+	default:
+	}
+	select {
+	case code := <-d.exited:
+		if code != 0 {
+			t.Fatalf("exit code %d, want 0", code)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the agent didn't exit")
+	}
+	<-d.done
+	if d.ar.effectorRuntime().Running() {
+		t.Fatal("the effector runtime is still running after the exit")
+	}
+}
+
+// TestRunDaemon_SignalStopsEffectorsBeforeCrons: on SIGTERM the effector runtime stops
+// accepting at once and drains while the crons stop, rather than after them.
+func TestRunDaemon_SignalStopsEffectorsBeforeCrons(t *testing.T) {
+	d := startEffectorDaemon(t)
+	d.sigs <- syscall.SIGTERM
+	d.assertStopsAcceptingThenExits(t)
+}
+
+// TestRunDaemon_SignalDuringReloadDrainStopsEffectors: the same for a SIGTERM that arrives
+// while a reload waits for in-flight collector runs.
+func TestRunDaemon_SignalDuringReloadDrainStopsEffectors(t *testing.T) {
+	d := startEffectorDaemon(t)
+	d.cancel() // reload: the drain waits for the blocked collector run
+	time.Sleep(50 * time.Millisecond)
+	if code := readyz(t, d.addr); code != http.StatusOK {
+		t.Fatalf("/readyz = %d during a reload, want 200: a reload keeps the effector runtime", code)
+	}
+	d.sigs <- syscall.SIGTERM
+	d.assertStopsAcceptingThenExits(t)
 }

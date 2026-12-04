@@ -372,6 +372,8 @@ What the agent does with them:
 - The listener serves `POST /v1/webhook` (signed deliveries; 202 queued, 409 older generation, 410 unknown action, 403
   target outside the action's allowlist, 401 bad signature or timestamp, 503 while starting without keys, restarting a
   plugin or shutting down), `GET /healthz`, `GET /readyz` and `GET /metrics` (Prometheus, `ccf_effector_*`).
+- On SIGINT/SIGTERM, deliveries get 503 and `/readyz` fails at once. In-flight calls finish (up to `apply_timeout`,
+  within 30s) while the collector runs stop, then the plugins and the listener stop.
 - One call at a time per effect, the newest generation wins, up to `max_concurrency` calls per plugin; a failed `Apply`
   or `Clear` of a state effect is retried (30s doubling to 1h). Every result is reported to the API.
 - The heartbeat carries `effector.registration_revision` and `effector.held_digest`; the response's delivery keys

@@ -87,16 +87,30 @@ func (ar *AgentRunner) effectorAPI() effectorrt.API {
 	return effectorrt.NewSDKAPI(client.Effector, client.NewRequest)
 }
 
-// shutdownEffectors stops the effector runtime: deliveries get 503, in-flight calls finish
-// up to their timeout, then the plugins and the listener stop.
+// shutdownEffectors stops the effector runtime and waits for it (beginShutdownEffectors).
 func (ar *AgentRunner) shutdownEffectors() {
+	ar.beginShutdownEffectors()()
+}
+
+// beginShutdownEffectors starts stopping the effector runtime on SIGINT/SIGTERM, and returns
+// a func that waits until it has stopped. Deliveries get 503 and /readyz fails before it
+// returns; the drain (in-flight calls finish up to their timeout, then the plugins and the
+// listener stop, all within effectorShutdownTimeout) runs in the background, so it overlaps
+// the crons stopping instead of waiting for them.
+func (ar *AgentRunner) beginShutdownEffectors() (wait func()) {
 	effectors := ar.effectorRuntime()
 	if effectors == nil {
-		return
+		return func() {}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), effectorShutdownTimeout)
-	defer cancel()
-	effectors.Shutdown(ctx)
+	effectors.StopAccepting()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ctx, cancel := context.WithTimeout(context.Background(), effectorShutdownTimeout)
+		defer cancel()
+		effectors.Shutdown(ctx)
+	}()
+	return func() { <-done }
 }
 
 func effectorLogger(config *agentConfig) hclog.Logger {
