@@ -137,11 +137,12 @@ change here must keep working with them.
   `effector.Serve` (or go-plugin's `Serve` without a `TLSProvider` of its own).
 - `EffectRequest.effect_document` is always the effect object itself, never a delivery
   body wrapping it. Plugins must read the target from it as given, without unwrapping an
-  `"effect"` member: the agent checks that target, and refuses (403 `target-mismatch`, or
-  held but never applied when fetched) a document with a top-level `"effect"` member in any
-  letter case (encoding/json matches `"Effect"` to an `effect` field). It also refuses a
-  document with an object holding two keys equal under case folding, anywhere (`target`
-  and `Target`, or an exact duplicate): parsers disagree on which one wins.
+  `"effect"` member: the agent checks that target, and refuses (403 `target-mismatch`, or,
+  when fetched, held and reported failed, never passed to the plugin) a document with a
+  top-level `"effect"` member in any letter case (encoding/json matches `"Effect"` to an
+  `effect` field). It also refuses a document with an object holding two keys equal under
+  case folding, anywhere (`target` and `Target`, or an exact duplicate): parsers disagree
+  on which one wins.
 - `applied.refs` and `applied.links` in an effect document are untrusted: data round-tripped
   through the API, never checked by the agent, which checks only the target. A plugin must
   never let them choose or widen the target, and must check that any target-like value in

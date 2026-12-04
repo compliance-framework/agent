@@ -385,16 +385,26 @@ What the agent does with them:
   with the size and the cap and counts `ccf_effector_messages_too_large_total{plugin,method}`. That plugin isn't
   reconciled, and its `ListEffects` answers `ResourceExhausted`, until what it holds fits again; deliveries, `Apply`
   and `Clear` go on, and `/readyz` still answers 200. Alert on the counter.
+- Effector plugins need an API with the effector routes. Startup never completes, and `/readyz` answers 503, while
+  registration fails: against an API without them (`PUT /api/agent/instances/{id}/effector` answers 404), or when
+  `public_url` isn't the base URL an admin set for this agent (409; the API compares them normalised: scheme and host
+  lowercased, a default port and a trailing slash removed). The agent retries the registration with backoff (1s
+  doubling to 5m), logging each failure; deliveries get 503 (no delivery keys) and the heartbeat carries no `effector`
+  block. Collector plugins are unaffected.
 - The listener serves `POST /v1/webhook` (signed deliveries; 202 queued, 409 older generation, 410 unknown action, 403
   effect refused: an `action.effect` other than the action's `effect` (`effect-mismatch`), a `rule.kind` outside the
   action's `rule_kinds` or, without them, the kinds the plugin declares for the effect (`rule-kind-not-allowed`), a
   target outside the action's allowlist, not matching its scheme's value pattern, an effect document with
   a top-level `effect` member in any letter case, or one with an object holding two keys equal but for letter case
   (`target` and `Target`, or an exact duplicate), anywhere, 401 bad signature or timestamp, 503 while starting without keys,
-  before the plugin has started, while it restarts after a crash or a failed ping, or while shutting down),
-  `GET /healthz`, `GET /readyz` and `GET /metrics` (Prometheus, `ccf_effector_*`). During a configuration-change
-  restart a delivery is answered 202 and queued: its target is checked against the plugin's previous manifest, and
-  again against the new one before it is applied.
+  before the plugin has started, while it restarts after a crash or a failed ping, or while shutting down; 400 for a
+  `ccf-effector-protocol` other than 1 (`unsupported-protocol`) or a body that can't be read or parsed
+  (`unreadable-body`, `malformed-body`), 413 for a body over 10 MiB, 422 for an unknown event `type`, and 200
+  `{"status":"duplicate"}` for a `webhook-id` it accepted in the last 10 minutes), `GET /healthz`, `GET /readyz` and
+  `GET /metrics` (Prometheus, `ccf_effector_*`). The API retries none of 400, 413 and 422: it logs them, and the agent
+  doesn't hold that generation, so the next heartbeat's resync fetches it. During a configuration-change restart a
+  delivery is answered 202 and queued: its target is checked against the plugin's previous manifest, and again
+  against the new one before it is applied.
 - The agent checks an effect's `target` against the action's targets and the plugin's scheme, and its `action.effect`
   and `rule.kind` against the action, as above (a fetched effect it refuses is reported failed and held, never
   applied), and nothing else in the document. The `refs` and `links` of its `applied` block are untrusted: the
@@ -416,8 +426,9 @@ What the agent does with them:
   10s), all within 30s, while the collector runs stop; then the plugins and the listener stop.
 - One call at a time per effect, the newest generation wins, up to `max_concurrency` calls per plugin; a failed `Apply`
   or `Clear` of a state effect is retried (30s doubling to 1h). Every result is reported to the API.
-- The heartbeat carries `effector.registration_revision` and `effector.held_digest`; the response's delivery keys
-  replace the agent's, and `resync: true` refetches every effect and reconciles.
+- The heartbeat carries `effector.registration_revision` and `effector.held_digest`, once the startup fetch has
+  finished. The response's delivery keys replace the agent's: an empty list keeps the current ones, and a key that
+  isn't Ed25519 or doesn't decode is skipped (logged). `resync: true` refetches every effect and reconciles.
 - Past `stale_after` without a successful API call the agent is stale: it logs it, and
   `ccf_effector_api_last_contact_age_seconds` shows it. A changed `stale_after` applies from the next check (every
   tenth of it, between 1s and 30s), without a restart. `on_stale` accepts only `keep`, so effects stay as they are:
