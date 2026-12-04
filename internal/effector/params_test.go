@@ -5,12 +5,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/compliance-framework/api/pkg/agentconfig"
 	"github.com/compliance-framework/api/pkg/effector/params"
+	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -421,4 +426,71 @@ func TestRegistration_Params(t *testing.T) {
 		require.NoError(t, err)
 		assert.NotContains(t, string(body), `"params"`)
 	})
+}
+
+// listingPlugin lists its effects through the helper in Configure, as a plugin rebuilding
+// its state after a restart would.
+type listingPlugin struct {
+	*fakePlugin
+	listMu sync.Mutex
+	listed [][]*proto.EffectRequest // ListEffects' answer in each Configure
+}
+
+func (p *listingPlugin) Configure(ctx context.Context, req *proto.ConfigureRequest, helper ef.HelperServer) (*proto.ConfigureResponse, error) {
+	resp, err := helper.ListEffects(ctx, &proto.ListEffectsRequest{})
+	if err != nil {
+		return nil, err
+	}
+	p.listMu.Lock()
+	p.listed = append(p.listed, resp.GetEffects())
+	p.listMu.Unlock()
+	return p.fakePlugin.Configure(ctx, req, helper)
+}
+
+func (p *listingPlugin) Listed() [][]*proto.EffectRequest {
+	p.listMu.Lock()
+	defer p.listMu.Unlock()
+	return slices.Clone(p.listed)
+}
+
+type listingLauncher struct{ p *listingPlugin }
+
+func (l listingLauncher) Launch(context.Context, *PluginSpec, hclog.Logger) (Plugin, Process, error) {
+	return l.p, &fakeProc{}, nil
+}
+
+// TestRuntime_ListEffectsDuringARestartKeepsLocksAndDefaults: ListEffects from the new
+// process's Configure in a configuration-change restart, before its manifest is known,
+// gives the effect the operator's locked params and the plugin's default on_clear, from the
+// manifest the plugin had before. With no manifest at all an effect has no request (Y10).
+func TestRuntime_ListEffectsDuringARestartKeepsLocksAndDefaults(t *testing.T) {
+	schema := []byte(`{"type":"object","properties":{"mode":{"type":"string","enum":["dry-run","apply"],"default":"apply"}}}`)
+	p := &listingPlugin{fakePlugin: &fakePlugin{paramsSchema: schema}}
+	block, plugins := testPluginConfig()
+	act := plugins["slack"].Actions["notify-platform"]
+	act.Params = &agentconfig.ActionParams{Defaults: map[string]any{"mode": "dry-run"}, Locked: []string{"mode"}}
+	plugins["slack"].Actions["notify-platform"] = act
+	cfg, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	r := New(Options{Launcher: listingLauncher{p}, Reporter: &recordingReporter{}, SkipListenerForTests: true, DisableReconcileTimers: true})
+	a, _ := NewRegistry(cfg).Action("notify-platform")
+	_, err = r.effectRequest(a, effectDoc("e0", 1, "activated", "active", "slack-channel:#platform-a"))
+	require.ErrorIs(t, err, errNoManifest, "no manifest at all: no request")
+
+	require.NoError(t, r.Apply(t.Context(), cfg))
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	waitUntil(t, "ready", r.Ready)
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "applied", func() bool { return len(p.Params()) == 1 })
+	assert.Equal(t, map[string]any{"mode": "dry-run"}, p.Params()[0])
+
+	plugins["slack"].Config = map[string]string{"token": "rotated"} // restarts the plugin
+	cfg2, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Apply(t.Context(), cfg2))
+	listed := p.Listed()
+	require.Len(t, listed, 2)
+	require.Len(t, listed[1], 1, "the restart's Configure lists e1")
+	assert.Equal(t, map[string]any{"mode": "dry-run"}, listed[1][0].GetParams().AsMap(), "the operator's lock")
+	assert.Equal(t, "resolve", listed[1][0].GetOnClear(), "the plugin's default on_clear")
 }

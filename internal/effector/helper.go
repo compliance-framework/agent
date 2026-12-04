@@ -38,7 +38,8 @@ func (h *helper) ListEffects(_ context.Context, req *proto.ListEffectsRequest) (
 		er, err := h.r.effectRequest(a, e)
 		if err != nil {
 			// Invalid rule params: the effect is reported failed, and the plugin never
-			// gets it.
+			// gets it. No manifest yet (the plugin's first Configure): the action's
+			// on_clear and params' locks are unknown, so it isn't listed.
 			continue
 		}
 		out.Effects = append(out.Effects, er)

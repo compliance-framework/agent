@@ -2,6 +2,7 @@ package effector
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"time"
 
@@ -11,16 +12,27 @@ import (
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 )
 
-// onClear is the action's on_clear: its own, else the plugin's default for the effect, else
-// none (what registration sends).
-func (r *Runtime) onClear(a *ActionSpec) string {
-	return firstNonEmpty(a.OnClear, CapabilityFor(r.sup.Manifest(a.Plugin), a.Effect).GetDefaultOnClear(), agentconfig.OnClearNone)
+// onClear is the action's on_clear: its own, else the plugin's default for the effect in
+// manifest, else none (what registration sends).
+func onClear(a *ActionSpec, manifest *proto.Manifest) string {
+	return firstNonEmpty(a.OnClear, CapabilityFor(manifest, a.Effect).GetDefaultOnClear(), agentconfig.OnClearNone)
 }
 
+// errNoManifest: the plugin has never been described, so the action's default on_clear and
+// the params schema the operator's defaults and locks apply to are unknown.
+var errNoManifest = errors.New("the plugin's manifest is not known yet")
+
 // effectRequest builds the request for e with the action's resolved on_clear and the
-// effective params for the plugin's parameter schema.
+// effective params for the plugin's parameter schema, from its manifest or, while a
+// configuration change restarts it, the one it had before (manifestOf): the helper is live
+// while the new process is configured, before its manifest is known. Without either it is
+// errNoManifest: an effect is never sent without its on_clear and its params' locks.
 func (r *Runtime) effectRequest(a *ActionSpec, e *Entry) (*proto.EffectRequest, error) {
-	return effectRequest(a, e, r.onClear(a), paramsSchema(r.sup.Manifest(a.Plugin), a.Effect))
+	manifest := r.manifestOf(a.Plugin, r.plugin(a.Plugin))
+	if manifest == nil {
+		return nil, errNoManifest
+	}
+	return effectRequest(a, e, onClear(a, manifest), paramsSchema(manifest, a.Effect))
 }
 
 // execFor returns the queue's exec function for a plugin: call Apply or Clear for the
@@ -56,6 +68,10 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 			return false
 		}
 		req, err := r.effectRequest(a, e)
+		if errors.Is(err, errNoManifest) {
+			// The plugin went down after Client: its restart replays every effect it holds.
+			return false
+		}
 		if err != nil {
 			// Invalid rule params (or an unusable action config) fail the same way on a
 			// retry: report failed without calling the plugin, and don't retry. A new

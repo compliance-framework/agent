@@ -10,7 +10,9 @@ import (
 // Configure and stays usable for the life of the plugin process.
 type Helper interface {
 	// ListEffects returns the effects the agent holds for this plugin's actions,
-	// optionally filtered by action and target identity (empty means any).
+	// optionally filtered by action and target identity (empty means any). Called from a
+	// plugin's first Configure, before the agent knows its manifest, it returns none: each
+	// effect's on_clear and params need it.
 	ListEffects(ctx context.Context, action, target string) ([]*proto.EffectRequest, error)
 	// ReportStatus reports a result for one generation of an effect, for work that
 	// outlives the Apply or Clear call that started it. Reports for a generation older
