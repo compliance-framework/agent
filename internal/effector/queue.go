@@ -40,7 +40,8 @@ type queue struct {
 	mu      sync.Mutex
 	ctx     context.Context
 	max     int
-	paused  bool
+	paused  bool // Pause: a configuration change or a stop
+	held    bool // Hold: startup, until its step 4 (Release)
 	stopped bool
 	running int
 	slots   map[string]*slot
@@ -118,7 +119,7 @@ func (q *queue) Enqueue(t Task) {
 }
 
 func (q *queue) dispatchLocked() {
-	for !q.paused && !q.stopped && q.running < q.max && len(q.ready) > 0 {
+	for !q.paused && !q.held && !q.stopped && q.running < q.max && len(q.ready) > 0 {
 		id := q.ready[0]
 		q.ready = q.ready[1:]
 		s := q.slots[id]
@@ -187,6 +188,24 @@ func (q *queue) Pause() {
 func (q *queue) Resume() {
 	q.mu.Lock()
 	q.paused = false
+	q.dispatchLocked()
+	q.notifyLocked()
+	q.mu.Unlock()
+}
+
+// Hold stops starting new calls until Release, independently of Pause: startup holds a
+// queue until its step 4, and a configuration change pausing and resuming it meanwhile
+// doesn't release it, nor does Release resume a queue a configuration change paused.
+func (q *queue) Hold() {
+	q.mu.Lock()
+	q.held = true
+	q.mu.Unlock()
+}
+
+// Release ends Hold.
+func (q *queue) Release() {
+	q.mu.Lock()
+	q.held = false
 	q.dispatchLocked()
 	q.notifyLocked()
 	q.mu.Unlock()

@@ -110,6 +110,7 @@ type Runtime struct {
 	reg         *registrar // the registration worker's requests
 	ready       atomic.Bool
 	fetched     atomic.Bool // the startup fetch finished (or there is no API)
+	released    atomic.Bool // startup reached step 4: plugin queues are released
 	closing     atomic.Bool
 	outbox      atomic.Pointer[outbox]
 	patterns    sync.Map     // value_pattern -> *targets.ValuePattern (nil when it doesn't compile)
@@ -219,9 +220,10 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.setClosing(false)
 	r.fetched.Store(false)
+	r.released.Store(false)
 	r.outbox.Store(newOutbox(r, r.ctx))
 	for _, name := range sortedKeys(cfg.Plugins) {
-		if err := r.startPlugin(ctx, cfg.Plugins[name], true); err != nil {
+		if err := r.startPlugin(ctx, cfg.Plugins[name]); err != nil {
 			r.stopAllLocked(ctx)
 			r.cancel()
 			return err
@@ -263,8 +265,10 @@ func (r *Runtime) setClosing(closing bool) {
 	r.bgMu.Unlock()
 }
 
-// startPlugin starts spec's process and its queue (paused when paused is true).
-func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec, paused bool) error {
+// startPlugin starts spec's process and its queue. The queue is held until startup's step
+// 4 (bootstrap releases every queue), so a plugin a configuration change adds during
+// startup doesn't start calls before it either.
+func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec) error {
 	rt := &pluginRT{gate: &sync.RWMutex{}, stop: make(chan struct{}), specChanged: make(chan struct{}, 1)}
 	rt.spec.Store(spec)
 	rt.q = newQueue(r.ctx, spec.MaxConcurrency, r.execFor(spec.Name), rt.gate)
@@ -274,12 +278,13 @@ func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec, paused bool
 	if r.opts.RetryMax > 0 {
 		rt.q.retryMax = r.opts.RetryMax
 	}
-	if paused {
-		rt.q.Pause()
-	}
+	rt.q.Hold()
 	r.pmu.Lock()
 	r.plugins[spec.Name] = rt
 	r.pmu.Unlock()
+	if r.released.Load() {
+		rt.q.Release() // startup is past step 4 (released is set before bootstrap releases)
+	}
 	if err := r.sup.Start(ctx, spec); err != nil {
 		r.pmu.Lock()
 		delete(r.plugins, spec.Name)
@@ -376,7 +381,10 @@ func (r *Runtime) bootstrap(ctx context.Context) {
 	if !r.startupSync(ctx) {
 		return
 	}
-	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.Resume() })
+	// Step 4: release every queue held since its plugin started. A configuration change in
+	// progress keeps its own pause: it resumes the queue once the plugin is back.
+	r.released.Store(true)
+	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.Release() })
 	r.waitIdle(ctx)
 	r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(ctx, name, true) })
 	if ctx.Err() != nil {

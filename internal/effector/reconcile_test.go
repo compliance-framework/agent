@@ -6,11 +6,14 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
+	"github.com/compliance-framework/api/pkg/agentconfig"
+	sdktypes "github.com/compliance-framework/api/sdk/types"
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -348,4 +351,101 @@ func TestRuntime_ConfigChangeRestartChecksTargetValues(t *testing.T) {
 	waitUntil(t, "the queued delivery applied", func() bool { return countPrefix(rep.Reports(), "ok:1:applied") == 1 })
 	assert.Zero(t, countPrefix(rep.Reports(), "bad"), "reports = %v", rep.Reports())
 	assert.Zero(t, countPrefix(p.Calls(), "Apply:bad"), "calls = %v", p.Calls())
+}
+
+// fetchGateAPI registers at once and blocks the startup fetch until release is closed.
+type fetchGateAPI struct {
+	nopAPI
+	release chan struct{}
+}
+
+func (a *fetchGateAPI) ListAllEffects(ctx context.Context, _, _ string) ([]sdktypes.Effect, error) {
+	select {
+	case <-a.release:
+		return nil, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// newFetchGateRuntime returns a runtime (not started) whose startup fetch blocks until the
+// returned func is called.
+func newFetchGateRuntime(t *testing.T, p *fakePlugin) (*Runtime, func()) {
+	t.Helper()
+	api := &fetchGateAPI{release: make(chan struct{})}
+	r := New(Options{Launcher: &fakeLauncher{plugin: p}, Reporter: &recordingReporter{}, API: func() API { return api },
+		RestartBase: 10 * time.Millisecond, BootstrapRetryBase: 10 * time.Millisecond,
+		SkipListenerForTests: true, DisableReconcileTimers: true})
+	release := sync.OnceFunc(func() { close(api.release) })
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	t.Cleanup(release)
+	return r, release
+}
+
+// TestRuntime_ConfigChangeDuringStartupFetchKeepsQueuesHeld: deliveries accepted while the
+// startup fetch runs are processed after it (startup step 4), even when a configuration
+// change restarts their plugin, or adds a plugin, before it finishes.
+func TestRuntime_ConfigChangeDuringStartupFetchKeepsQueuesHeld(t *testing.T) {
+	p := &fakePlugin{}
+	r, releaseFetch := newFetchGateRuntime(t, p)
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "registered", func() bool { return r.Revision() == 1 })
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+
+	block, plugins := testPluginConfig()
+	plugins["slack"].Config = map[string]string{"token": "t2"} // a restart
+	plugins["other"] = &agentconfig.Plugin{Type: agentconfig.PluginTypeEffector, Source: "./fake", Actions: map[string]agentconfig.Action{
+		"notify-other": {Effect: "notify", Targets: agentconfig.ActionTargets{Include: []string{"slack-channel:#other-*"}}},
+	}}
+	cfg, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	require.NoError(t, r.Apply(t.Context(), cfg))
+	e2 := effectDoc("e2", 1, "activated", "active", "slack-channel:#other-a")
+	e2.Effect.Action.EffectorAction = "notify-other"
+	require.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(e2))
+	time.Sleep(50 * time.Millisecond)
+	require.False(t, r.fetched.Load())
+	assert.Zero(t, countPrefix(p.Calls(), "Apply:"), "nothing is applied before the startup fetch: %v", p.Calls())
+
+	releaseFetch()
+	waitUntil(t, "ready", r.Ready)
+	waitUntil(t, "both applied", func() bool {
+		return countPrefix(p.Calls(), "Apply:e1:1") == 1 && countPrefix(p.Calls(), "Apply:e2:1") == 1
+	})
+}
+
+// TestRuntime_StartupFetchDuringRestartKeepsItPaused: when the startup fetch finishes while a
+// configuration change restarts a plugin, startup doesn't resume its queue: a delivery
+// accepted during the restart is applied once the plugin is back, not dropped by a call to
+// a plugin that is between stop and start.
+func TestRuntime_StartupFetchDuringRestartKeepsItPaused(t *testing.T) {
+	describeGate := make(chan struct{})
+	releaseDescribe := sync.OnceFunc(func() { close(describeGate) })
+	t.Cleanup(releaseDescribe)
+	var armed atomic.Bool
+	p := &fakePlugin{manifest: func(*proto.Manifest) {
+		if armed.Load() {
+			<-describeGate // the restart's Describe
+		}
+	}}
+	r, releaseFetch := newFetchGateRuntime(t, p)
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "registered", func() bool { return r.Revision() == 1 })
+
+	armed.Store(true)
+	cfg := testConfig(t)
+	cfg.Plugins["slack"].Config = map[string]string{"token": "t2"} // a restart
+	done := make(chan error, 1)
+	go func() { done <- r.Apply(context.Background(), cfg) }()
+	waitUntil(t, "the restart in progress", func() bool { return r.plugin("slack").changing.Load() && !r.sup.Ready("slack") })
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+
+	releaseFetch() // the startup fetch finishes during the restart
+	waitUntil(t, "fetched", r.fetched.Load)
+	time.Sleep(50 * time.Millisecond)
+	armed.Store(false)
+	releaseDescribe()
+	require.NoError(t, <-done)
+	waitUntil(t, "ready", r.Ready)
+	waitUntil(t, "e1 applied", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 1 })
 }

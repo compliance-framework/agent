@@ -68,7 +68,7 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 		old, existed := cur.Plugins[name]
 		if !existed {
 			r.logger.Info("Effector plugin added", "plugin", name)
-			if err := r.startPlugin(ctx, next, false); err != nil {
+			if err := r.startPlugin(ctx, next); err != nil {
 				errs = append(errs, err)
 				continue
 			}
