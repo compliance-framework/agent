@@ -382,6 +382,49 @@ func newFetchGateRuntime(t *testing.T, p *fakePlugin) (*Runtime, func()) {
 	return r, release
 }
 
+// TestRuntime_NoReconcileBeforeTheStartupFetch: a configuration change registered, or a
+// crash restart replayed, while the startup fetch runs doesn't call Reconcile, with or
+// without deliveries queued: the agent doesn't hold every effect yet. Bootstrap reconciles
+// after the fetch.
+func TestRuntime_NoReconcileBeforeTheStartupFetch(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		trigger func(t *testing.T, r *Runtime)
+	}{
+		{"config change", func(t *testing.T, r *Runtime) {
+			cfg := testConfig(t)
+			cfg.Plugins["slack"].Config = map[string]string{"token": "t2"} // a restart
+			require.NoError(t, r.Apply(t.Context(), cfg))
+			waitUntil(t, "the change registered", func() bool {
+				r.reg.mu.Lock()
+				defer r.reg.mu.Unlock()
+				return r.reg.want >= 2 && r.reg.done == r.reg.want
+			})
+		}},
+		{"crash restart", func(t *testing.T, r *Runtime) {
+			l := r.opts.Launcher.(*fakeLauncher)
+			l.lastProc().Kill()
+			waitUntil(t, "restarted", func() bool { return l.Launches() >= 2 && r.sup.Ready("slack") })
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &fakePlugin{}
+			r, releaseFetch := newFetchGateRuntime(t, p)
+			require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+			waitUntil(t, "registered", func() bool { return r.Revision() == 1 })
+
+			tc.trigger(t, r)
+			time.Sleep(200 * time.Millisecond)
+			require.False(t, r.fetched.Load())
+			assert.Zero(t, countPrefix(p.Calls(), "Reconcile:"), "Reconcile before the startup fetch: %v", p.Calls())
+
+			releaseFetch()
+			waitUntil(t, "ready", r.Ready)
+			assert.Positive(t, countPrefix(p.Calls(), "Reconcile:"), "bootstrap reconciles after the fetch")
+		})
+	}
+}
+
 // TestRuntime_ConfigChangeDuringStartupFetchKeepsQueuesHeld: deliveries accepted while the
 // startup fetch runs are processed after it (startup step 4), even when a configuration
 // change restarts their plugin, or adds a plugin, before it finishes.

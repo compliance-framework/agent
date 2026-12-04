@@ -13,10 +13,13 @@ import (
 
 // Reconcile calls the plugin's Reconcile with every effect it holds and reports the
 // outcomes. With wait false it is skipped while calls for the plugin are in flight;
-// with wait true it waits for them.
+// with wait true it waits for them. Before the startup fetch has finished it does nothing:
+// the agent doesn't hold every effect yet, and bootstrap reconciles every plugin after the
+// fetch (startup step 5), so a configuration change or a crash restart during startup
+// doesn't hand a plugin a partial set.
 func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 	rt := r.plugin(plugin)
-	if rt == nil {
+	if rt == nil || !r.fetched.Load() {
 		return
 	}
 	if wait {
