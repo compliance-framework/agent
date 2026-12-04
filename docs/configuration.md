@@ -388,6 +388,11 @@ What the agent does with them:
   sends one. The API retries neither: on a 401 it marks the agent's effector failing until a delivery succeeds, and it
   logs a 431. Either way the agent doesn't hold that generation, so the held digests differ and the next heartbeat's
   resync fetches it. A proxy in front of the listener must keep a delivery's headers under the cap.
+- Before reading a body the listener checks the webhook headers, the timestamp window, that it has delivery keys and
+  the number of signatures, so an unsigned request is refused unread (401, or 503 without keys); a Content-Length over
+  10 MiB is answered 413. At most 64 MiB of bodies are read at once, counted by Content-Length (10 MiB when unknown):
+  a delivery that doesn't fit is answered 503 with `Retry-After: 1`, and the API retries it. The listener keeps at most
+  256 connections open; further connections wait in the kernel's accept queue until one closes.
 - On SIGINT/SIGTERM, deliveries get 503 and `/readyz` fails at once. In-flight calls finish (up to `apply_timeout`)
   and their status reports are sent (up to 10s), all within 30s, while the collector runs stop; then the plugins and
   the listener stop.

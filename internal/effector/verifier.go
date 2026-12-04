@@ -116,32 +116,63 @@ func (v *Verifier) HasKeys() bool {
 // Verify checks the timestamp and that at least one v1a signature in the header verifies
 // with one of the keys.
 func (v *Verifier) Verify(id, timestamp string, body []byte, signatureHeader string) error {
+	c, err := v.Precheck(id, timestamp, signatureHeader)
+	if err != nil {
+		return err
+	}
+	msg := make([]byte, 0, len(c.Prefix)+len(body))
+	return c.Verify(append(append(msg, c.Prefix...), body...))
+}
+
+// SignedCheck is a delivery that passed Precheck: what's left is to check its signatures
+// over the signed content, Prefix followed by the body.
+type SignedCheck struct {
+	// Prefix is the signed content before the body: "{webhook-id}.{webhook-timestamp}.".
+	Prefix string
+	parts  []string
+	keys   map[string]ed25519.PublicKey
+}
+
+// Precheck checks everything Verify can without the body: the headers are there, the
+// timestamp is within the window, delivery keys are installed and the header carries at
+// most MaxSignatureParts signatures. The listener runs it before reading the body, so an
+// unsigned request is refused without being read.
+func (v *Verifier) Precheck(id, timestamp, signatureHeader string) (*SignedCheck, error) {
 	if id == "" || timestamp == "" || signatureHeader == "" {
-		return fmt.Errorf("%w: missing webhook headers", ErrBadSignature)
+		return nil, fmt.Errorf("%w: missing webhook headers", ErrBadSignature)
 	}
 	ts, err := strconv.ParseInt(strings.TrimSpace(timestamp), 10, 64)
 	if err != nil {
-		return fmt.Errorf("%w: %w", ErrBadTimestamp, err)
+		return nil, fmt.Errorf("%w: %w", ErrBadTimestamp, err)
 	}
 	window := v.Window
 	if window <= 0 {
 		window = DefaultTimestampWindow
 	}
 	if d := v.now().Sub(time.Unix(ts, 0)); d > window || d < -window {
-		return ErrBadTimestamp
+		return nil, ErrBadTimestamp
 	}
 	v.mu.RLock()
 	keys := v.keys
 	v.mu.RUnlock()
 	if len(keys) == 0 {
-		return ErrNoKeys
+		return nil, ErrNoKeys
 	}
 	parts := strings.Fields(signatureHeader)
 	if len(parts) > MaxSignatureParts {
-		return fmt.Errorf("%w: more than %d signatures", ErrBadSignature, MaxSignatureParts)
+		return nil, fmt.Errorf("%w: more than %d signatures", ErrBadSignature, MaxSignatureParts)
 	}
-	msg := []byte(id + "." + strings.TrimSpace(timestamp) + "." + string(body)) // built once
-	for _, part := range parts {
+	return &SignedCheck{Prefix: id + "." + strings.TrimSpace(timestamp) + ".", parts: parts, keys: keys}, nil
+}
+
+// Verify checks that at least one v1a signature verifies over msg (Prefix and the body)
+// with one of the keys.
+func (c *SignedCheck) Verify(msg []byte) error {
+	if len(msg) < len(c.Prefix) || string(msg[:len(c.Prefix)]) != c.Prefix {
+		return fmt.Errorf("%w: the signed content doesn't start with the webhook id and timestamp", ErrBadSignature)
+	}
+	keys := c.keys
+	for _, part := range c.parts {
 		version, sig, ok := strings.Cut(part, ",")
 		if !ok || version != "v1a" {
 			continue

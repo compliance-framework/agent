@@ -2,14 +2,17 @@ package effector
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -338,4 +341,213 @@ func TestReceiver_StartAndShutdown(t *testing.T) {
 
 	err = (&Receiver{Deliveries: &fakeDeliveries{}, Verifier: &Verifier{}}).Start(&Config{Listen: "127.0.0.1:0", TLSCert: "/nope.crt", TLSKey: "/nope.key"})
 	assert.Error(t, err, "a missing certificate fails the start")
+}
+
+// readFlag is a request body that records whether it was read.
+type readFlag struct {
+	io.Reader
+	read atomic.Bool
+}
+
+func (b *readFlag) Read(p []byte) (int, error) {
+	b.read.Store(true)
+	return b.Reader.Read(p)
+}
+
+// TestReceiver_RefusesUnsignedRequestsUnread: what can be checked without the body is,
+// before the body is read: a request with missing or stale headers, too many signatures,
+// no delivery keys yet, a Content-Length over the cap or no room in the body budget is
+// answered without reading its body. Once the budget frees, a signed delivery is accepted.
+func TestReceiver_RefusesUnsignedRequestsUnread(t *testing.T) {
+	s := newTestSigner(t)
+	now := time.Now().Unix()
+	sig := "v1a," + base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	cases := []struct {
+		name    string
+		noKeys  bool
+		length  int64
+		headers map[string]string
+		want    int
+		reason  string
+	}{
+		{name: "missing signature", headers: map[string]string{HeaderWebhookID: "d1", HeaderWebhookTimestamp: strconv.FormatInt(now, 10)}, want: http.StatusUnauthorized, reason: "bad-signature"},
+		{name: "stale timestamp", headers: map[string]string{HeaderWebhookID: "d1", HeaderWebhookTimestamp: strconv.FormatInt(now-3600, 10), HeaderWebhookSignature: sig}, want: http.StatusUnauthorized, reason: "bad-timestamp"},
+		{name: "too many signatures", headers: map[string]string{HeaderWebhookID: "d1", HeaderWebhookTimestamp: strconv.FormatInt(now, 10), HeaderWebhookSignature: strings.Repeat(sig+" ", MaxSignatureParts+1)}, want: http.StatusUnauthorized, reason: "bad-signature"},
+		{name: "no keys", noKeys: true, headers: map[string]string{HeaderWebhookID: "d1", HeaderWebhookTimestamp: strconv.FormatInt(now, 10), HeaderWebhookSignature: sig}, want: http.StatusServiceUnavailable, reason: "no-keys"},
+		{name: "content length over the cap", length: MaxWebhookBytes + 1, headers: map[string]string{HeaderWebhookID: "d1", HeaderWebhookTimestamp: strconv.FormatInt(now, 10), HeaderWebhookSignature: sig}, want: http.StatusRequestEntityTooLarge, reason: "too-large"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &Verifier{}
+			if !tc.noKeys {
+				require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+			}
+			rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: v}
+			body := &readFlag{Reader: strings.NewReader(`{"type":"effect.apply"}`)}
+			req := httptest.NewRequest(http.MethodPost, "/v1/webhook", body)
+			if tc.length > 0 {
+				req.ContentLength = tc.length
+			}
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			rc.Handler().ServeHTTP(rec, req)
+			assert.Equal(t, tc.want, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), tc.reason)
+			assert.False(t, body.read.Load(), "the body was read")
+		})
+	}
+
+	t.Run("body budget full", func(t *testing.T) {
+		v := &Verifier{}
+		require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+		d := &fakeDeliveries{}
+		rc := &Receiver{Deliveries: d, Verifier: v, bodyBudget: 1 << 20}
+		require.NoError(t, rc.bodySemaphore().Acquire(t.Context(), 1<<20)) // deliveries being read
+		var doc map[string]any
+		require.NoError(t, json.Unmarshal(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a").Doc, &doc))
+		signed := s.request(t, "", "d1", now, map[string]any{"type": "effect.apply", "effect": doc})
+		raw, err := io.ReadAll(signed.Body)
+		require.NoError(t, err)
+		body := &readFlag{Reader: bytes.NewReader(raw)}
+		req := httptest.NewRequest(http.MethodPost, "/v1/webhook", body)
+		req.Header = signed.Header
+		rec := httptest.NewRecorder()
+		rc.Handler().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+		assert.Equal(t, "1", rec.Header().Get("Retry-After"))
+		assert.False(t, body.read.Load(), "the body was read")
+
+		rc.bodySemaphore().Release(1 << 20)
+		req = httptest.NewRequest(http.MethodPost, "/v1/webhook", bytes.NewReader(raw))
+		req.Header = signed.Header
+		rec = httptest.NewRecorder()
+		rc.Handler().ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+		assert.Equal(t, []string{"e1:1"}, d.Accepted())
+	})
+}
+
+// TestReceiver_ConnectionsOverTheCapWait: past the connection cap a new connection isn't
+// served (it waits in the accept queue, holding no descriptor in the agent) until one of
+// the open connections closes.
+func TestReceiver_ConnectionsOverTheCapWait(t *testing.T) {
+	rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: &Verifier{}, maxConns: 2}
+	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+	t.Cleanup(func() { rc.Shutdown(t.Context()) })
+	addr := rc.Addr().String()
+	var idle []net.Conn
+	for range 2 {
+		c, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		idle = append(idle, c)
+	}
+	t.Cleanup(func() {
+		for _, c := range idle {
+			_ = c.Close()
+		}
+	})
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	get := func(timeout time.Duration) error {
+		ctx, cancel := context.WithTimeout(t.Context(), timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/healthz", nil)
+		require.NoError(t, err)
+		resp, err := client.Do(req)
+		if err == nil {
+			_ = resp.Body.Close()
+		}
+		return err
+	}
+	assert.Error(t, get(300*time.Millisecond), "a connection over the cap was served")
+	require.NoError(t, idle[0].Close())
+	assert.NoError(t, get(5*time.Second), "a connection under the cap after one closed")
+}
+
+// TestReceiver_UnsignedBodiesHoldBoundedMemory: concurrent unsigned 10 MiB requests (fresh
+// timestamp, a well-formed wrong signature) are read at most DefaultBodyBudget at a time;
+// the rest are answered 503 unread. The heap grows by about the budget, not by the number
+// of clients times the body (16 clients took 400 MiB before).
+func TestReceiver_UnsignedBodiesHoldBoundedMemory(t *testing.T) {
+	s := newTestSigner(t)
+	v := &Verifier{}
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+	rc := &Receiver{Deliveries: &fakeDeliveries{}, Verifier: v}
+	require.NoError(t, rc.Start(&Config{Listen: "127.0.0.1:0"}))
+	t.Cleanup(func() { rc.Shutdown(t.Context()) })
+	url := "http://" + rc.Addr().String() + "/v1/webhook"
+
+	runtime.GC()
+	var base runtime.MemStats
+	runtime.ReadMemStats(&base)
+	var peak atomic.Uint64
+	stop := make(chan struct{})
+	sampled := make(chan struct{})
+	go func() {
+		defer close(sampled)
+		var m runtime.MemStats
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+			runtime.ReadMemStats(&m)
+			if m.HeapInuse > peak.Load() {
+				peak.Store(m.HeapInuse)
+			}
+		}
+	}()
+	sig := "v1a," + base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	const clients = 16
+	var wg sync.WaitGroup
+	codes := make([]int, clients)
+	for i := range clients {
+		wg.Go(func() {
+			req, err := http.NewRequest(http.MethodPost, url, &slowBody{left: MaxWebhookBytes, chunk: 1 << 20, pause: 20 * time.Millisecond})
+			if err != nil {
+				return
+			}
+			req.ContentLength = MaxWebhookBytes
+			req.Header.Set(HeaderWebhookID, fmt.Sprintf("dlv_x_%d", i))
+			req.Header.Set(HeaderWebhookTimestamp, strconv.FormatInt(time.Now().Unix(), 10))
+			req.Header.Set(HeaderWebhookSignature, sig)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return
+			}
+			codes[i] = resp.StatusCode
+			_ = resp.Body.Close()
+		})
+	}
+	wg.Wait()
+	close(stop)
+	<-sampled
+	grew := int64(peak.Load()) - int64(base.HeapInuse)
+	t.Logf("codes=%v heap grew %d MiB", codes, grew>>20)
+	for _, c := range codes {
+		assert.Contains(t, []int{0, http.StatusUnauthorized, http.StatusServiceUnavailable}, c)
+	}
+	assert.Less(t, grew, int64(DefaultBodyBudget+32<<20), "unsigned bodies held %d MiB", grew>>20)
+}
+
+// slowBody sends n bytes in chunks, pausing between them.
+type slowBody struct {
+	left  int
+	chunk int
+	pause time.Duration
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	if b.left == 0 {
+		return 0, io.EOF
+	}
+	n := min(len(p), b.chunk, b.left)
+	for i := range n {
+		p[i] = 'a'
+	}
+	b.left -= n
+	time.Sleep(b.pause)
+	return n, nil
 }
