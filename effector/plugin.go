@@ -27,6 +27,13 @@
 // dropped for a newer generation. Only an agent restart before the API accepted them loses
 // them: the next agent replays the API's document.
 //
+// Refs and links are untrusted: they are data round-tripped through the API, which the
+// agent can't verify, and the agent checks only the effect's target, never them. A plugin
+// must never let refs or links choose or widen the target. A plugin keeping a target-like
+// value in refs (a channel, a repository, a message's conversation) must check that it
+// matches the effect's target before acting on it, and act on the target, or start
+// afresh, when it doesn't.
+//
 // Parameter names: a capability's params_schema (Capability.params_schema) must name its
 // properties, at every depth, in lowercase snake_case (layout, on.repeated.text,
 // max_lines). Operators set defaults for them in the agent's config file, whose keys viper

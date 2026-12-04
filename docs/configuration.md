@@ -384,6 +384,11 @@ What the agent does with them:
   `GET /healthz`, `GET /readyz` and `GET /metrics` (Prometheus, `ccf_effector_*`). During a configuration-change
   restart a delivery is answered 202 and queued: its target is checked against the plugin's previous manifest, and
   again against the new one before it is applied.
+- The agent checks an effect's `target` against the action's targets and the plugin's scheme, and nothing else in the
+  document. The `refs` and `links` of its `applied` block are untrusted: the plugin's own data, round-tripped through
+  the API. A plugin must never let them choose or widen the target, and must check that any target-like value in refs
+  (a channel, a repository) matches the effect's target before acting on it; a plugin that doesn't can be steered to
+  a target the action excludes.
 - Request limits: the listener's request headers are capped at 16 KiB, and a bigger request is answered 431 before it
   is read. A `webhook-signature` header with more than 4 signatures is answered 401 without checking any; the API
   sends one. The API retries neither: on a 401 it marks the agent's effector failing until a delivery succeeds, and it

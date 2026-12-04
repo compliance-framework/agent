@@ -142,6 +142,10 @@ change here must keep working with them.
   letter case (encoding/json matches `"Effect"` to an `effect` field). It also refuses a
   document with an object holding two keys equal under case folding, anywhere (`target`
   and `Target`, or an exact duplicate): parsers disagree on which one wins.
+- `applied.refs` and `applied.links` in an effect document are untrusted: data round-tripped
+  through the API, never checked by the agent, which checks only the target. A plugin must
+  never let them choose or widen the target, and must check that any target-like value in
+  refs (a channel, a repository) matches the effect's target before acting on it.
 - When adding an agent-owned prop, add it to the list under "Domain rules" below too.
 
 ## Change together
