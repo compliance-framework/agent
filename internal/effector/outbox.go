@@ -151,8 +151,14 @@ func (o *outbox) worker(id string, s *outSlot) {
 		if p == nil {
 			return
 		}
-		o.send(s, p)
+		o.sendRecovered(s, p)
 	}
+}
+
+// sendRecovered sends p (send); a panic drops p, and the worker goes on with the slot.
+func (o *outbox) sendRecovered(s *outSlot, p *pendingReport) {
+	defer recoverPanic(o.r.logger, "status report", nil)
+	o.send(s, p)
 }
 
 // send sends p, retrying failures with backoff. A report that arrives meanwhile replaces it

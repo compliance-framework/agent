@@ -285,6 +285,7 @@ func CapabilityFor(m *proto.Manifest, effect string) *proto.Capability {
 // every CheckInterval, and at once when woken (wakeWatcher).
 func (s *Supervisor) watch(sp *supervised) {
 	defer close(sp.done)
+	defer recoverPanic(sp.logger, "plugin watcher", nil)
 	interval := s.CheckInterval
 	if interval <= 0 {
 		interval = DefaultCheckInterval

@@ -27,7 +27,8 @@ func (r *Runtime) effectRequest(a *ActionSpec, e *Entry) (*proto.EffectRequest, 
 // task's generation and report the result. A failed state effect is retried, and so is a
 // call whose plugin process was gone (not reported).
 func (r *Runtime) execFor(plugin string) ExecFunc {
-	return func(ctx context.Context, t Task) bool {
+	return func(ctx context.Context, t Task) (retry bool) {
+		defer recoverPanic(r.logger, "effect call", nil) // not retried
 		e, ok := r.store.Get(t.EffectID)
 		if !ok || e.Generation() != t.Generation {
 			return false // dropped, or a newer generation is queued
@@ -160,11 +161,12 @@ func isFinal(e *Entry, statusValue string) bool {
 	return false
 }
 
-// entriesFor returns the held effects for plugin's actions whose target the current config
+// entriesFor returns the held effects for plugin's actions in reg whose target the config
 // allows (checkTarget). Refused ones stay held (the held digest matches the API's) but are
-// never passed to the plugin.
-func (r *Runtime) entriesFor(plugin string) []*Entry {
-	reg := r.registry.Load()
+// never passed to the plugin. Callers look the entries' actions up in the same reg: a
+// configuration change can swap the runtime's registry at any time, and an action added
+// between two loads would have no spec in the first.
+func (r *Runtime) entriesFor(reg *Registry, plugin string) []*Entry {
 	held := r.store.Filter(func(e *Entry) bool {
 		a, ok := reg.Action(e.Action())
 		return ok && a.Plugin == plugin

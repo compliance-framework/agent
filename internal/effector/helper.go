@@ -23,10 +23,11 @@ type helper struct {
 	plugin string
 }
 
-func (h *helper) ListEffects(_ context.Context, req *proto.ListEffectsRequest) (*proto.ListEffectsResponse, error) {
+func (h *helper) ListEffects(_ context.Context, req *proto.ListEffectsRequest) (_ *proto.ListEffectsResponse, err error) {
+	defer recoverPanic(h.r.logger, "EffectorHelper.ListEffects", &err)
 	reg := h.r.registry.Load()
 	out := &proto.ListEffectsResponse{}
-	for _, e := range h.r.entriesFor(h.plugin) {
+	for _, e := range h.r.entriesFor(reg, h.plugin) {
 		if req.GetAction() != "" && e.Action() != req.GetAction() {
 			continue
 		}
@@ -45,7 +46,8 @@ func (h *helper) ListEffects(_ context.Context, req *proto.ListEffectsRequest) (
 	return out, nil
 }
 
-func (h *helper) ReportStatus(_ context.Context, req *proto.ReportStatusRequest) (*proto.ReportStatusResponse, error) {
+func (h *helper) ReportStatus(_ context.Context, req *proto.ReportStatusRequest) (_ *proto.ReportStatusResponse, err error) {
+	defer recoverPanic(h.r.logger, "EffectorHelper.ReportStatus", &err)
 	e, ok := h.r.store.Get(req.GetEffectId())
 	if !ok {
 		return nil, status.Errorf(codes.NotFound, "effect %s is not held", req.GetEffectId())

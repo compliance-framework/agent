@@ -333,7 +333,7 @@ func (r *Runtime) enqueueBehind(entries []*Entry) {
 // 403, an action moved to the plugin, a plugin added again after 410s). Effects with a call
 // queued, running or waiting for a retry are left alone.
 func (r *Runtime) enqueueOwed(plugin string, rt *pluginRT) {
-	for _, e := range r.entriesFor(plugin) {
+	for _, e := range r.entriesFor(r.registry.Load(), plugin) {
 		if e.owed() {
 			rt.q.EnqueueOwed(Task{EffectID: e.ID(), Generation: e.Generation()})
 		}

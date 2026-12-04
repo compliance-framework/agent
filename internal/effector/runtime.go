@@ -253,6 +253,7 @@ func (r *Runtime) goBackground(fn func()) bool {
 	r.bg.Add(1)
 	go func() {
 		defer r.bg.Done()
+		defer recoverPanic(r.logger, "background work", nil)
 		fn()
 	}()
 	return true
@@ -293,7 +294,10 @@ func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec) error {
 		return err
 	}
 	if !r.opts.DisableReconcileTimers {
-		go r.reconcileTimer(spec.Name, rt)
+		go func() {
+			defer recoverPanic(r.logger, "reconcile timer", nil)
+			r.reconcileTimer(spec.Name, rt)
+		}()
 	}
 	return nil
 }

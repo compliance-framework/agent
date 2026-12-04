@@ -35,7 +35,7 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 	}
 	spec := rt.spec.Load()
 	reg := r.registry.Load()
-	entries := r.entriesFor(plugin)
+	entries := r.entriesFor(reg, plugin)
 	req := &proto.ReconcileRequest{}
 	byID := map[string]*Entry{}
 	for _, e := range entries {
@@ -129,7 +129,7 @@ func (r *Runtime) onRestart(plugin string) {
 
 // replay queues every held effect of the plugin, waits for the queue, then reconciles.
 func (r *Runtime) replay(ctx context.Context, plugin string, rt *pluginRT) {
-	for _, e := range r.entriesFor(plugin) {
+	for _, e := range r.entriesFor(r.registry.Load(), plugin) {
 		rt.q.Enqueue(Task{EffectID: e.ID(), Generation: e.Generation()})
 	}
 	rt.q.WaitIdle(ctx)

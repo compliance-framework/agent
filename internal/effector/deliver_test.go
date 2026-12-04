@@ -307,7 +307,7 @@ func TestRuntime_AmbiguousKeysAreRefused(t *testing.T) {
 	r.Reconcile(t.Context(), "slack", true)
 	time.Sleep(50 * time.Millisecond)
 	assert.Zero(t, countPrefix(p.Calls(), "Apply:"), "calls = %v", p.Calls())
-	for _, e := range r.entriesFor("slack") {
+	for _, e := range r.entriesFor(r.registry.Load(), "slack") {
 		t.Errorf("entriesFor gives the plugin %s", e.ID())
 	}
 }
@@ -380,7 +380,7 @@ func TestRuntime_RefusedDeliveriesKeepTheHeldDigest(t *testing.T) {
 	calls := p.Calls()
 	assert.Zero(t, countPrefix(calls, "Apply:e-excluded"), "calls = %v", calls)
 	assert.Zero(t, countPrefix(calls, "Apply:e-unknown"), "calls = %v", calls)
-	for _, e := range r.entriesFor("slack") {
+	for _, e := range r.entriesFor(r.registry.Load(), "slack") {
 		assert.Equal(t, "e-ok", e.ID(), "a refused effect is never given to the plugin")
 	}
 }
