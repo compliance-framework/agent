@@ -327,6 +327,19 @@ func (r *Runtime) enqueueBehind(entries []*Entry) {
 	}
 }
 
+// enqueueOwed queues Apply or Clear, as their state says, for the held entries of a plugin
+// the plugin owes a call (Entry.owed) and whose target the current configuration allows:
+// after a configuration change, the effects it makes actionable (a target allowed since a
+// 403, an action moved to the plugin, a plugin added again after 410s). Effects with a call
+// queued, running or waiting for a retry are left alone.
+func (r *Runtime) enqueueOwed(plugin string, rt *pluginRT) {
+	for _, e := range r.entriesFor(plugin) {
+		if e.owed() {
+			rt.q.EnqueueOwed(Task{EffectID: e.ID(), Generation: e.Generation()})
+		}
+	}
+}
+
 // startupSync registers (through the registration worker, which retries) and fetches every
 // effect (retrying), then queues what's behind (startup steps 2-4).
 func (r *Runtime) startupSync(ctx context.Context) bool {

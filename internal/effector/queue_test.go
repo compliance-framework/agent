@@ -6,6 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/assert"
 )
 
 func TestQueue_NewestGenerationWinsAndPerEffectSerialization(t *testing.T) {
@@ -164,4 +166,42 @@ func TestQueue_GateExcludesReconcile(t *testing.T) {
 		t.Fatal("gate still held after the call")
 	}
 	gate.Unlock()
+}
+
+// TestQueue_EnqueueOwedLeavesCallsInHand: an owed call for a generation already running,
+// queued or waiting for its retry adds nothing; one for a newer generation, or an effect the
+// queue has nothing for, is queued.
+func TestQueue_EnqueueOwedLeavesCallsInHand(t *testing.T) {
+	release := make(chan struct{})
+	var mu sync.Mutex
+	runs := map[Task]int{}
+	q := newQueue(t.Context(), 4, func(_ context.Context, task Task) bool {
+		if task.EffectID == "e1" && task.Generation == 1 {
+			<-release
+		}
+		mu.Lock()
+		runs[task]++
+		mu.Unlock()
+		return task.EffectID == "e3" // e3 fails: retried after an hour
+	}, &sync.RWMutex{})
+	q.retryBase = time.Hour
+
+	q.Enqueue(Task{"e1", 1})
+	waitUntil(t, "e1 running", func() bool { return len(q.Pending()) == 0 })
+	q.EnqueueOwed(Task{"e1", 1}) // running
+	q.Enqueue(Task{"e3", 1})
+	waitUntil(t, "e3 waiting for its retry", func() bool { mu.Lock(); defer mu.Unlock(); return runs[Task{"e3", 1}] == 1 })
+	q.EnqueueOwed(Task{"e3", 1}) // waiting for its retry
+	q.Pause()
+	q.Enqueue(Task{"e2", 1})
+	q.EnqueueOwed(Task{"e2", 1}) // queued
+	q.EnqueueOwed(Task{"e4", 1}) // nothing in hand: queued
+	q.Resume()
+	close(release)
+	q.EnqueueOwed(Task{"e1", 2}) // newer: queued
+	waitUntil(t, "idle", func() bool { mu.Lock(); defer mu.Unlock(); return runs[Task{"e1", 2}] == 1 && runs[Task{"e4", 1}] == 1 })
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, map[Task]int{{"e1", 1}: 1, {"e1", 2}: 1, {"e2", 1}: 1, {"e3", 1}: 1, {"e4", 1}: 1}, runs)
 }

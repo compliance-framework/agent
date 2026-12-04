@@ -33,7 +33,13 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 			return false // dropped, or a newer generation is queued
 		}
 		a, rt, ok := r.pluginOf(e.Action())
-		if !ok || a.Plugin != plugin {
+		if !ok {
+			return false
+		}
+		if a.Plugin != plugin {
+			// A configuration change moved the action to another plugin while the task was
+			// queued here: that plugin owes the call.
+			rt.q.EnqueueOwed(t)
 			return false
 		}
 		if reason := r.checkTarget(a, e); reason != "" {

@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	ef "github.com/compliance-framework/agent/effector"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
 )
 
@@ -68,6 +69,17 @@ func (e *Entry) AppliedGeneration() int64 {
 // effect must be applied or cleared (startup step 4).
 func (e *Entry) Behind() bool {
 	return e.Effect.Applied == nil || e.AppliedGeneration() < e.Generation()
+}
+
+// owed reports whether the plugin still owes the effect a call for its current generation:
+// it hasn't returned a result for it in this process (produced), and the API has no status
+// for it (Behind) or only a failed one, such as the agent's own refusal of a target the
+// configuration allows by now.
+func (e *Entry) owed() bool {
+	if e.produced >= e.Generation() {
+		return false
+	}
+	return e.Behind() || e.Effect.Applied.Status == ef.StatusFailed
 }
 
 // IsEvent reports whether the effect comes from an event rule (one occurrence, not retried

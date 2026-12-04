@@ -118,6 +118,23 @@ func (q *queue) Enqueue(t Task) {
 	q.notifyLocked()
 }
 
+// EnqueueOwed queues t unless the effect already has a call for its generation, or a newer
+// one, queued, running or waiting for its retry: a call the runtime owes the effect, not a
+// delivery (Runtime.enqueueOwed).
+func (q *queue) EnqueueOwed(t Task) {
+	q.mu.Lock()
+	if s := q.slots[t.EffectID]; s != nil {
+		if (s.running != nil && s.running.Generation >= t.Generation) ||
+			(s.pending != nil && s.pending.Generation >= t.Generation) ||
+			(s.timer != nil && s.retryGen >= t.Generation) {
+			q.mu.Unlock()
+			return
+		}
+	}
+	q.mu.Unlock()
+	q.Enqueue(t)
+}
+
 func (q *queue) dispatchLocked() {
 	for !q.paused && !q.held && !q.stopped && q.running < q.max && len(q.ready) > 0 {
 		id := q.ready[0]

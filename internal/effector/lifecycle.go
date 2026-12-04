@@ -38,8 +38,10 @@ func (r *Runtime) stopServices(ctx context.Context) {
 // (plugin-runtime.md#configuration-changes). For each plugin whose source, config or
 // actions changed: stop starting calls for it (deliveries are queued), let in-flight calls
 // finish up to their timeout, restart it if its source or config changed (otherwise only
-// run ValidateAction), then resume (process the queue) and ask the registration worker to
-// re-register, which then reconciles them.
+// run ValidateAction), queue the calls it owes the effects the change makes actionable
+// (enqueueOwed), then resume (process the queue) and ask the registration worker to
+// re-register, which then reconciles them. Added plugins are queued and reconciled the same
+// way.
 // Plugins that didn't change aren't touched; effects in memory are kept.
 //
 // On an error the runtime keeps running with what could be applied (a plugin that failed
@@ -73,6 +75,7 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 				continue
 			}
 			applied.Plugins[name] = next
+			touched = append(touched, name) // its effects held meanwhile (410) are owed calls
 			reregister = true
 			continue
 		}
@@ -132,6 +135,9 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 	r.registry.Store(NewRegistry(&applied))
 	for _, name := range touched {
 		if rt := r.plugin(name); rt != nil {
+			if r.fetched.Load() { // before it, the startup fetch queues what is behind
+				r.enqueueOwed(name, rt)
+			}
 			rt.changing.Store(false)
 			rt.q.Resume()
 		}

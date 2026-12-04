@@ -413,7 +413,10 @@ What the agent does with them:
   `plugins.<p>.actions.<a>.params`: adding a `params.locked` entry is safe, changing a `params.defaults` value or
   removing a lock is unsafe (it needs `apply_all`). On an applied change, a plugin whose
   source or config changed is drained and restarted, one whose actions changed only re-validates them, and the agent
-  registers again; plugins that didn't change aren't touched, and the listener keeps running. Changes to
+  registers again; plugins that didn't change aren't touched, and the listener keeps running. The changed and added
+  plugins then apply or clear, as their state says, the effects the change makes actionable (a target allowed since
+  its 403, an action moved to them, deliveries answered 410 while the plugin was disabled) unless the plugin has
+  already returned a result for that generation, and are reconciled once registered. Changes to
   `effector.listen` or `effector.tls` in the file take effect after a restart. A certificate renewed in place (new
   contents at the same `tls.cert` and `tls.key` paths) is served from the next connection without one; while the
   new pair doesn't load, the previous one is kept, and the load is tried again at the next change or every second (a

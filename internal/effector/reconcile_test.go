@@ -3,6 +3,7 @@ package effector
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"sync"
@@ -513,4 +514,120 @@ func TestRuntime_StartupFetchDuringRestartKeepsItPaused(t *testing.T) {
 	require.NoError(t, <-done)
 	waitUntil(t, "ready", r.Ready)
 	waitUntil(t, "e1 applied", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 1 })
+}
+
+// y8Config is testPluginConfig with edit applied, and an "other" plugin when withOther.
+func y8Config(t *testing.T, withOther bool, edit func(plugins map[string]*agentconfig.Plugin)) *Config {
+	t.Helper()
+	block, plugins := testPluginConfig()
+	if withOther {
+		plugins["other"] = &agentconfig.Plugin{Type: agentconfig.PluginTypeEffector, Source: "./fake", Actions: map[string]agentconfig.Action{
+			"notify-other": {Effect: "notify", Targets: agentconfig.ActionTargets{Include: []string{"slack-channel:#other-*"}}},
+		}}
+	}
+	if edit != nil {
+		edit(plugins)
+	}
+	cfg, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	return cfg
+}
+
+func withExclude(exclude ...string) func(map[string]*agentconfig.Plugin) {
+	return func(plugins map[string]*agentconfig.Plugin) {
+		act := plugins["slack"].Actions["notify-platform"]
+		act.Targets.Exclude = exclude
+		plugins["slack"].Actions["notify-platform"] = act
+	}
+}
+
+// TestRuntime_ConfigChangeCallsWhatItMakesActionable: a configuration change applies or
+// clears, as its state says, every held effect it makes actionable, without a restart or a
+// new generation (Y8): a target allowed since its 403, or since the agent refused it at a
+// fetch; an action moved to another plugin with a delivery queued on the old one; a plugin
+// enabled again after its deliveries got 410. A result the plugin already returned isn't
+// asked for again while its report is pending.
+func TestRuntime_ConfigChangeCallsWhatItMakesActionable(t *testing.T) {
+	t.Run("targets widened after a 403", func(t *testing.T) {
+		p := &fakePlugin{}
+		r, _ := newTestRuntime(t, p, &recordingReporter{})
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e2", 1, "activated", "active", "slack-channel:#platform-b")).Status)
+		waitUntil(t, "e2 applied", func() bool { return countPrefix(p.Calls(), "Apply:e2:1") == 1 })
+		require.NoError(t, r.Apply(t.Context(), y8Config(t, false, withExclude("slack-channel:#platform-exec", "slack-channel:#platform-b"))))
+		// An active effect, and a clear of an applied one, both refused for their target.
+		assert.Equal(t, http.StatusForbidden, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-exec")).Status)
+		assert.Equal(t, http.StatusForbidden, r.Accept(effectDoc("e2", 2, "cleared", "inactive", "slack-channel:#platform-b")).Status)
+		// Refused by the agent at a fetch: the API holds its failed report.
+		refused := effectDoc("e3", 1, "activated", "active", "slack-channel:#platform-b")
+		refused.Effect.Applied = &sdktypes.EffectApplied{Generation: 1, Status: ef.StatusFailed}
+		require.Equal(t, OfferStored, r.store.Offer(refused))
+
+		require.NoError(t, r.Apply(t.Context(), y8Config(t, false, withExclude())))
+		waitUntil(t, "applied and cleared", func() bool {
+			c := p.Calls()
+			return countPrefix(c, "Apply:e1:1") == 1 && countPrefix(c, "Clear:e2:2") == 1 && countPrefix(c, "Apply:e3:1") == 1
+		})
+	})
+
+	t.Run("an action moved with a delivery queued on the old plugin", func(t *testing.T) {
+		release := make(chan struct{})
+		p := &fakePlugin{apply: func(_ context.Context, doc map[string]any) (*proto.Result, error) {
+			if doc["id"] == "e-busy" {
+				<-release
+			}
+			return &proto.Result{Status: ef.StatusApplied}, nil
+		}}
+		r, _ := newTestRuntimeWith(t, p, &recordingReporter{}, y8Config(t, true, nil))
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e-busy", 1, "activated", "active", "slack-channel:#platform-b")).Status)
+		waitUntil(t, "e-busy running", func() bool { return countPrefix(p.Calls(), "Apply:e-busy:1") == 1 })
+		moved := y8Config(t, true, func(plugins map[string]*agentconfig.Plugin) {
+			plugins["other"].Actions["notify-platform"] = plugins["slack"].Actions["notify-platform"]
+			plugins["slack"].Actions = map[string]agentconfig.Action{"keep": {Effect: "notify",
+				Targets: agentconfig.ActionTargets{Include: []string{"slack-channel:#keep-*"}}}}
+		})
+		done := make(chan error, 1)
+		go func() { done <- r.Apply(context.Background(), moved) }()
+		waitUntil(t, "slack draining", func() bool { return r.plugin("slack").changing.Load() })
+		// Queued on slack, which waits for e-busy; the change moves its action to other.
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+		close(release)
+		require.NoError(t, <-done)
+		waitUntil(t, "e1 applied", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") >= 1 })
+		time.Sleep(50 * time.Millisecond)
+		assert.Equal(t, 1, countPrefix(p.Calls(), "Apply:e1:1"), "once: %v", p.Calls())
+	})
+
+	t.Run("a plugin enabled again after 410s", func(t *testing.T) {
+		p := &fakePlugin{}
+		r, _ := newTestRuntimeWith(t, p, &recordingReporter{}, y8Config(t, true, nil))
+		require.NoError(t, r.Apply(t.Context(), y8Config(t, false, nil)))
+		e := effectDoc("e-o", 1, "activated", "active", "slack-channel:#other-a")
+		e.Effect.Action.EffectorAction = "notify-other"
+		assert.Equal(t, http.StatusGone, r.Accept(e).Status)
+		require.NoError(t, r.Apply(t.Context(), y8Config(t, true, nil)))
+		waitUntil(t, "e-o applied", func() bool { return countPrefix(p.Calls(), "Apply:e-o:1") == 1 })
+	})
+
+	t.Run("a task queued on a plugin that no longer has the action", func(t *testing.T) {
+		p := &fakePlugin{}
+		r, _ := newTestRuntimeWith(t, p, &recordingReporter{}, y8Config(t, true, nil))
+		require.Equal(t, OfferStored, r.store.Offer(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")))
+		assert.False(t, r.execFor("other")(t.Context(), Task{EffectID: "e1", Generation: 1}))
+		waitUntil(t, "applied through slack's queue", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 1 })
+	})
+
+	t.Run("no second call while the report is pending", func(t *testing.T) {
+		p := &fakePlugin{}
+		rep := &funcReporter{fn: func(int, string, int64, *proto.Result) error { return errors.New("503") }}
+		r, _ := newTestRuntime(t, p, rep)
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+		waitUntil(t, "e1 reported", func() bool { return len(rep.Attempts()) >= 1 })
+		require.NoError(t, r.Apply(t.Context(), y8Config(t, false, withExclude("slack-channel:#platform-x"))))
+		require.NoError(t, r.Apply(t.Context(), y8Config(t, true, withExclude())))
+		time.Sleep(100 * time.Millisecond)
+		assert.Equal(t, 1, countPrefix(p.Calls(), "Apply:e1:1"), "calls = %v", p.Calls())
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
+		r.Shutdown(ctx) // the report never goes through
+	})
 }
