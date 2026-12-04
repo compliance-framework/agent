@@ -1,12 +1,14 @@
 package effector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/compliance-framework/api/sdk"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
@@ -22,7 +24,8 @@ type RequestFunc func(ctx context.Context, method, path string, body io.Reader) 
 // raw effects list (RawEffectLister) so fetched documents are kept as the API sent them.
 type sdkAPI struct {
 	API
-	request RequestFunc
+	request     RequestFunc
+	pageTimeout time.Duration // per page of the effects list (0: fetchPageTimeout)
 }
 
 // NewSDKAPI wraps the SDK's effector client and its authenticated request function. The
@@ -72,7 +75,8 @@ func HeaderClient(c *http.Client) *http.Client {
 }
 
 // ListAllEffectsRaw pages through GET /api/agent/effects and returns each effect object as
-// the API sent it. It fails if the API returns the same cursor twice.
+// the API sent it. Each page, read in full, gets its own deadline (fetchPageTimeout): ctx
+// bounds the whole list. It fails if the API returns the same cursor twice.
 func (a sdkAPI) ListAllEffectsRaw(ctx context.Context, plugin, state string) ([]json.RawMessage, error) {
 	all := []json.RawMessage{}
 	seen := map[string]bool{}
@@ -109,6 +113,8 @@ func (a sdkAPI) ListAllEffectsRaw(ctx context.Context, plugin, state string) ([]
 }
 
 func (a sdkAPI) listPage(ctx context.Context, path string) ([]json.RawMessage, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, cmp.Or(a.pageTimeout, fetchPageTimeout))
+	defer cancel()
 	h := http.Header{sdktypes.EffectorProtocolHeader: {sdktypes.EffectorProtocolVersion}}
 	resp, err := a.request(withRequestHeaders(ctx, h), http.MethodGet, path, nil)
 	if err != nil {

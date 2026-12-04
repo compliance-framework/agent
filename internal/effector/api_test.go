@@ -333,6 +333,52 @@ func TestSDKAPI_ListAllEffectsRaw(t *testing.T) {
 	assert.ErrorAs(t, err, &statusErr)
 }
 
+// TestSDKAPI_EachPageGetsItsOwnDeadline: every page of the effects list gets the page
+// deadline, so a list of 8 pages taking 40 s each (scaled down: 50 ms, with a 250 ms page
+// deadline) completes though it outlasts any one page's deadline, and a page that stalls
+// fails the list once its deadline passes (Y11).
+func TestSDKAPI_EachPageGetsItsOwnDeadline(t *testing.T) {
+	const pages, delay, pageTimeout = 8, 50 * time.Millisecond, 250 * time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
+		wait := delay
+		if r.URL.Query().Get("state") == "stall" && idx == 3 {
+			wait = time.Hour
+		}
+		select {
+		case <-time.After(wait):
+		case <-r.Context().Done():
+			return
+		}
+		meta := map[string]any{}
+		if idx+1 < pages {
+			meta["next-cursor"] = strconv.Itoa(idx + 1)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": []any{map[string]any{"id": strconv.Itoa(idx)}}, "meta": meta})
+	}))
+	defer srv.Close()
+	api := sdkAPI{pageTimeout: pageTimeout, request: func(ctx context.Context, method, path string, _ io.Reader) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, method, srv.URL+path, nil)
+		if err != nil {
+			return nil, err
+		}
+		return http.DefaultClient.Do(req)
+	}}
+
+	start := time.Now()
+	docs, err := api.ListAllEffectsRaw(t.Context(), "", "")
+	require.NoError(t, err)
+	assert.Len(t, docs, pages)
+	assert.Greater(t, time.Since(start), pageTimeout, "the list outlasted one page's deadline")
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	start = time.Now()
+	_, err = api.ListAllEffectsRaw(ctx, "", "stall")
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 5*time.Second, "the stalled page's deadline ended the list")
+}
+
 // nopAPI answers every call at once with nothing.
 type nopAPI struct{}
 

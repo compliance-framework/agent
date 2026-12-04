@@ -39,10 +39,13 @@ type RawEffectLister interface {
 // changes), or nil when none is configured.
 type APIFunc func() API
 
-// Timeouts and backoff for API calls.
+// Timeouts and backoff for API calls. A fetch's pages each get fetchPageTimeout (sdkAPI),
+// so a slow fetch that keeps progressing completes; fetchTimeout only stops one that pages
+// on and on.
 const (
 	apiCallTimeout       = 30 * time.Second
-	fetchTimeout         = 5 * time.Minute
+	fetchPageTimeout     = 2 * time.Minute
+	fetchTimeout         = time.Hour
 	defaultBootstrapBase = time.Second
 	defaultBootstrapMax  = 5 * time.Minute
 )

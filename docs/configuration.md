@@ -378,7 +378,8 @@ What the agent does with them:
   the scheduler and never get the `ApiHelper` (no evidence).
 - Startup: start the plugins, register the actions with the API (`PUT /api/agent/instances/{id}/effector`), fetch every
   effect, apply or clear what the API has no status for at the current generation, `Reconcile` each plugin, then
-  `/readyz` answers 200.
+  `/readyz` answers 200. A fetch (at startup or a resync) gives each page of the effects list 2 minutes, and the
+  whole list up to an hour; a page that times out fails the fetch, which is retried from the first page.
 - The listener serves `POST /v1/webhook` (signed deliveries; 202 queued, 409 older generation, 410 unknown action, 403
   effect refused: an `action.effect` other than the action's `effect` (`effect-mismatch`), a `rule.kind` outside the
   action's `rule_kinds` or, without them, the kinds the plugin declares for the effect (`rule-kind-not-allowed`), a
