@@ -404,8 +404,8 @@ func (r *Runtime) Shutdown(ctx context.Context) {
 }
 
 // bootstrap runs the startup steps after the plugins are up: register and fetch every
-// effect when an API is configured, apply or clear what's behind, reconcile, then report
-// ready.
+// effect when an API is configured, apply or clear what's behind, reconcile every plugin
+// (concurrently), then report ready.
 func (r *Runtime) bootstrap(ctx context.Context) {
 	if !r.startupSync(ctx) {
 		return
@@ -415,7 +415,17 @@ func (r *Runtime) bootstrap(ctx context.Context) {
 	r.released.Store(true)
 	r.forEachPlugin(func(_ string, rt *pluginRT) { rt.q.Release() })
 	r.waitIdle(ctx)
-	r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(ctx, name, true) })
+	// Step 5: reconcile every plugin, concurrently, so one slow or hung plugin's Reconcile
+	// (each is bounded by its own reconcile_timeout) doesn't hold up the others'. Ready waits
+	// for all of them.
+	var wg sync.WaitGroup
+	r.forEachPlugin(func(name string, _ *pluginRT) {
+		wg.Go(func() {
+			defer recoverPanic(r.logger, "startup reconcile", nil)
+			r.Reconcile(ctx, name, true)
+		})
+	})
+	wg.Wait()
 	if !r.setReady(ctx) {
 		return
 	}

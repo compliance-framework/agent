@@ -11,6 +11,8 @@ import (
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
+	"github.com/compliance-framework/api/pkg/agentconfig"
+	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -265,4 +267,53 @@ func TestRuntime_ListenerServes(t *testing.T) {
 		_ = resp.Body.Close()
 	}
 	assert.Error(t, err, "the listener stopped")
+}
+
+// hungReconcile is a fakePlugin whose Reconcile doesn't return until release is closed.
+type hungReconcile struct {
+	*fakePlugin
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (h hungReconcile) Reconcile(ctx context.Context, _ *proto.ReconcileRequest) (*proto.ReconcileResponse, error) {
+	close(h.entered)
+	select {
+	case <-h.release:
+		return &proto.ReconcileResponse{}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+type byNameLauncher map[string]Plugin
+
+func (l byNameLauncher) Launch(_ context.Context, spec *PluginSpec, _ hclog.Logger) (Plugin, Process, error) {
+	return l[spec.Name], &fakeProc{}, nil
+}
+
+// TestRuntime_AHungStartupReconcileDoesntDelayTheOthers: startup reconciles every plugin
+// concurrently: a plugin whose Reconcile hangs doesn't delay a healthy plugin's, and the
+// runtime is ready once both are done (Z6).
+func TestRuntime_AHungStartupReconcileDoesntDelayTheOthers(t *testing.T) {
+	block, plugins := testPluginConfig()
+	plugins["a-hangs"] = plugins["slack"]
+	delete(plugins, "slack")
+	plugins["b-healthy"] = &agentconfig.Plugin{Type: agentconfig.PluginTypeEffector, Source: "./fake", Actions: map[string]agentconfig.Action{
+		"notify-b": {Effect: "notify", Targets: agentconfig.ActionTargets{Include: []string{"slack-channel:#b-*"}}},
+	}}
+	cfg, err := BuildConfig(block, plugins, "test", nil)
+	require.NoError(t, err)
+	hung := hungReconcile{fakePlugin: &fakePlugin{}, entered: make(chan struct{}), release: make(chan struct{})}
+	healthy := &fakePlugin{}
+	r := New(Options{Launcher: byNameLauncher{"a-hangs": hung, "b-healthy": healthy}, Reporter: &recordingReporter{},
+		SkipListenerForTests: true, DisableReconcileTimers: true})
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	require.NoError(t, r.Apply(t.Context(), cfg))
+
+	<-hung.entered
+	waitUntil(t, "the healthy plugin's startup Reconcile", func() bool { return countPrefix(healthy.Calls(), "Reconcile") == 1 })
+	assert.False(t, r.Ready(), "ready before every startup Reconcile is done")
+	close(hung.release)
+	waitUntil(t, "ready", r.Ready)
 }

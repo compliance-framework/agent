@@ -377,8 +377,8 @@ What the agent does with them:
   after a restart it is configured again, its effects are replayed and it is reconciled. Effector plugins never run on
   the scheduler and never get the `ApiHelper` (no evidence).
 - Startup: start the plugins, register the actions with the API (`PUT /api/agent/instances/{id}/effector`), fetch every
-  effect, apply or clear what the API has no status for at the current generation, `Reconcile` each plugin, then
-  `/readyz` answers 200. A fetch (at startup or a resync) gives each page of the effects list 2 minutes, and the
+  effect, apply or clear what the API has no status for at the current generation, `Reconcile` every plugin at once
+  (each up to its `reconcile_timeout`, so a slow one doesn't hold up the others), then `/readyz` answers 200. A fetch (at startup or a resync) gives each page of the effects list 2 minutes, and the
   whole list up to an hour; a page that times out fails the fetch, which is retried from the first page.
 - `Reconcile` and the helper's `ListEffects` carry every effect a plugin holds in one gRPC message, capped at 256 MiB
   (`effector.MaxMessageBytes`; about 9,000 effects of 30 KB). Over the cap the agent doesn't send it: it logs an error
