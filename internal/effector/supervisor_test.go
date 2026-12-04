@@ -258,8 +258,9 @@ func TestSupervisor_ExitedProcessIsNotReady(t *testing.T) {
 	assert.Equal(t, 2, l.Launches())
 }
 
-// TestSupervisor_Gone: only a gRPC Unavailable from a process that is gone (exited, not
-// answering a ping, stopped or replaced) is a gone process; the plugin's own errors are not.
+// TestSupervisor_Gone: any error from a stopped or replaced client, or gRPC Unavailable from
+// a current process that is gone (exited, not answering a ping), is a gone process; the
+// current plugin's own errors are not.
 func TestSupervisor_Gone(t *testing.T) {
 	unavailable := status.Error(codes.Unavailable, "error reading from server: EOF")
 	s, l, restarted := newTestSupervisor(t, &fakePlugin{})
@@ -277,7 +278,11 @@ func TestSupervisor_Gone(t *testing.T) {
 	waitUntil(t, "restarted by the wake", func() bool { return len(restarted()) == 1 })
 
 	other := &fakePlugin{}
+	closing := status.Error(codes.Canceled, "grpc: the client connection is closing")
 	assert.True(t, s.Gone("slack", other, unavailable), "a client the supervisor has replaced")
+	assert.True(t, s.Gone("slack", other, closing), "any error from a replaced client")
+	assert.False(t, s.Gone("slack", client, closing), "not Unavailable, from the current client")
 	s.Stop("slack")
 	assert.True(t, s.Gone("slack", client, unavailable), "a stopped plugin")
+	assert.True(t, s.Gone("slack", client, closing), "any error from a stopped plugin")
 }

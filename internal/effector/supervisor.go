@@ -374,12 +374,14 @@ func (s *Supervisor) Client(name string) (Plugin, error) {
 }
 
 // Gone reports whether a call on client failed because the plugin process is gone rather
-// than answering: the call failed with gRPC Unavailable, and the process has been stopped
-// or replaced since, has exited, or doesn't answer a ping. The watcher is woken to restart
-// it. Any other error, or Unavailable from a process that still answers pings, is the
-// plugin's answer.
+// than answering. Any error from a client that has been stopped or replaced since the call
+// started is (a killed process's connection fails with Canceled, "the client connection is
+// closing", not only Unavailable). For the current client, only gRPC Unavailable from a
+// process that has exited or doesn't answer a ping is; the watcher is woken to restart it.
+// Any other error, or Unavailable from a process that still answers pings, is the plugin's
+// answer.
 func (s *Supervisor) Gone(name string, client Plugin, err error) bool {
-	if err == nil || status.Code(err) != codes.Unavailable {
+	if err == nil {
 		return false
 	}
 	sp := s.get(name)
@@ -391,6 +393,9 @@ func (s *Supervisor) Gone(name string, client Plugin, err error) bool {
 	sp.mu.RUnlock()
 	if current != client || proc == nil {
 		return true // restarted or stopped since the call started
+	}
+	if status.Code(err) != codes.Unavailable {
+		return false
 	}
 	if !proc.Exited() && s.ping(proc) == nil {
 		return false

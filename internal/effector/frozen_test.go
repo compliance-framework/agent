@@ -4,6 +4,7 @@ package effector
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	ef "github.com/compliance-framework/agent/effector"
+	"github.com/compliance-framework/agent/effector/proto"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -128,4 +130,39 @@ func TestRuntime_ShutdownKillsAFrozenPlugin(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	returnsWithin(t, "Shutdown", time.Second+killTimeout+3*time.Second, proc, func() { r.Shutdown(ctx) })
+}
+
+// TestSupervisor_CallOnAReplacedRealClientIsGone: a call made on the client of a process the
+// watcher has since killed and replaced fails with gRPC's Canceled ("the client connection
+// is closing"), not Unavailable. It is a gone process (not reported as the effect's failure).
+func TestSupervisor_CallOnAReplacedRealClientIsGone(t *testing.T) {
+	spec := testConfig(t).Plugins["slack"]
+	spec.Path = buildFakePlugin(t)
+	cc := &cmdCapture{}
+	restarted := make(chan struct{}, 1)
+	s := &Supervisor{
+		Launcher:      GoPluginLauncher{Command: cc.command},
+		Helper:        func(string) ef.HelperServer { return nopHelper{} },
+		OnRestart:     func(string) { restarted <- struct{}{} },
+		RestartBase:   20 * time.Millisecond,
+		CheckInterval: time.Hour,
+	}
+	require.NoError(t, s.Start(t.Context(), spec))
+	t.Cleanup(func() { s.Stop("slack") })
+	old, err := s.Client("slack") // as execFor gets it before calling
+	require.NoError(t, err)
+
+	require.NoError(t, cc.last().Signal(syscall.SIGKILL))
+	waitUntil(t, "exited", func() bool { _, err := s.Client("slack"); return err != nil }) // wakes the watcher
+	select {
+	case <-restarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the plugin was not restarted")
+	}
+	doc, err := json.Marshal(map[string]any{"id": "e1", "generation": 1})
+	require.NoError(t, err)
+	_, err = old.Apply(t.Context(), &proto.EffectRequest{Action: "notify-platform", EffectDocument: doc})
+	require.Error(t, err)
+	t.Logf("call on the replaced client: %v", err)
+	assert.True(t, s.Gone("slack", old, err))
 }
