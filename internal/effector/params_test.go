@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -92,6 +93,75 @@ func TestBuildConfig_ActionParams(t *testing.T) {
 		declared.Locked[0] = "mention"
 		assert.Equal(t, []string{"layout"}, cfg.Plugins["slack"].Actions["notify-platform"].Params.Locked)
 	})
+}
+
+// TestInitPlugin_RefusesNUL: a NUL character where the API would answer the registration
+// 400 is refused when the plugin starts (startup, validate, a configuration change), with
+// the field's path in the registration body: in the plugin's params schema (a property
+// description), target schemes (an identifier, a value pattern, an example) and
+// observations, and in the operator's params defaults. Descriptions are exempt: the API
+// drops NULs from them. (A NUL in the action's own name, effect or target patterns is
+// refused by the configuration's validation.)
+func TestInitPlugin_RefusesNUL(t *testing.T) {
+	const schema = `{"type":"object","properties":{"layout":{"type":"string","description":"%s"}}}`
+	cases := []struct {
+		name     string
+		schema   string
+		manifest func(m *proto.Manifest)
+		params   map[string]any
+		action   func(a *ActionSpec)
+		wantErr  string // the path in the error; "": valid
+	}{
+		{name: "schema property description", schema: fmt.Sprintf(schema, `a\u0000b`),
+			wantErr: "action notify-platform: params.schema.properties.layout.description: must not contain a NUL character"},
+		{name: "operator default", schema: fmt.Sprintf(schema, "Layout"), params: map[string]any{"defaults": map[string]any{"layout": "a\x00b"}},
+			wantErr: "action notify-platform: params.defaults.layout: must not contain a NUL character"},
+		{name: "value pattern", manifest: func(m *proto.Manifest) { m.Capabilities[0].TargetSchemes[0].ValuePattern = "^#[a-z\x00-]+$" },
+			wantErr: "action notify-platform: target-schemes[0].value-pattern: must not contain a NUL character"},
+		{name: "scheme name", manifest: func(m *proto.Manifest) {
+			m.Capabilities[0].TargetSchemes = append(m.Capabilities[0].TargetSchemes, &proto.TargetScheme{Name: "slack\x00user"})
+		}, wantErr: "action notify-platform: target-schemes[1].name: must not contain a NUL character"},
+		{name: "example", manifest: func(m *proto.Manifest) { m.Capabilities[0].TargetSchemes[0].Example = "#a\x00" },
+			wantErr: "action notify-platform: target-schemes[0].example: must not contain a NUL character"},
+		{name: "observation type", manifest: func(m *proto.Manifest) {
+			m.Capabilities[0].Observations = []*proto.ObservationType{{Type: "ack\x00", Kind: "notice"}}
+		}, wantErr: "action notify-platform: observations[0].type: must not contain a NUL character"},
+		{name: "descriptions are exempt", manifest: func(m *proto.Manifest) { m.Capabilities[0].TargetSchemes[0].Description = "a\x00b" },
+			action: func(a *ActionSpec) { a.Description = "a\x00b" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &fakePlugin{paramsSchema: []byte(tc.schema), manifest: tc.manifest}
+			cfg := paramsConfig(t, tc.params)
+			if tc.action != nil {
+				tc.action(cfg.Plugins["slack"].Actions["notify-platform"])
+			}
+			_, err := initPlugin(context.Background(), p, cfg.Plugins["slack"], nil)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+
+			_, err = Validate(t.Context(), cfg, &fakeLauncher{plugin: p}, nil)
+			assert.ErrorContains(t, err, tc.wantErr, "validate refuses it")
+			r := New(Options{Launcher: &fakeLauncher{plugin: p}, SkipListenerForTests: true, DisableReconcileTimers: true})
+			assert.ErrorContains(t, r.Apply(t.Context(), cfg), tc.wantErr, "startup refuses it")
+		})
+	}
+}
+
+// TestRuntime_ConfigChangeWithNULIsRefused: a configuration change (a reload) whose params
+// defaults hold a NUL is refused, and the plugin keeps its previous actions.
+func TestRuntime_ConfigChangeWithNULIsRefused(t *testing.T) {
+	p := &fakePlugin{paramsSchema: []byte(testParamsSchema)}
+	r, _ := newTestRuntimeWith(t, p, nil, paramsConfig(t, nil))
+	err := r.Apply(t.Context(), paramsConfig(t, map[string]any{"defaults": map[string]any{"layout": "short", "on": map[string]any{"repeated": map[string]any{"text": "again\x00"}}}}))
+	assert.ErrorContains(t, err, "action notify-platform: params.defaults.on.repeated.text: must not contain a NUL character")
+	a, ok := r.registry.Load().Action("notify-platform")
+	require.True(t, ok)
+	assert.Nil(t, a.Params, "the previous actions are kept")
 }
 
 // TestInitPlugin_ParamsChecks covers the startup (and overlay) checks: the schema must be in

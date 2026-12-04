@@ -352,6 +352,9 @@ Rules, checked at startup (and on every overlay):
   the rule action's `params` (from the effect document) and the locked fields (the operator's value wins) into
   `EffectRequest.params`. Rule params that don't match the schema are not sent to the plugin: the delivery is accepted
   and the effect is reported `failed` with the field errors.
+- A NUL character is refused, with its path, in everything registration sends for an action: its name, effect, targets,
+  `params.defaults` and `params.locked`, and the plugin's target schemes, observations and `params_schema` for the
+  action's effect (descriptions excepted). The API can't store one and would refuse every registration.
 - Parameter names are kept exactly as written. Viper lowercases keys read from the configuration file, so plugins name
   their parameters in lowercase snake_case (`layout`, `on.repeated.text`), and `params.defaults` and `params.locked`
   use the same names.

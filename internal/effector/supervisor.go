@@ -188,7 +188,8 @@ func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.
 }
 
 // validateActions checks each action against the manifest (effect declared, target schemes
-// declared, rule kinds supported) and runs the plugin's ValidateAction.
+// declared, rule kinds supported, params, no NUL character the API would refuse) and runs
+// the plugin's ValidateAction.
 func validateActions(ctx context.Context, client Plugin, manifest *proto.Manifest, actions map[string]*ActionSpec) error {
 	var errs []error
 	for _, a := range sortedActions(actions) {
@@ -217,6 +218,7 @@ func validateActions(ctx context.Context, client Plugin, manifest *proto.Manifes
 			}
 		}
 		errs = append(errs, checkActionParams(a, capability.GetParamsSchema())...)
+		errs = append(errs, checkRegistrationNUL(a, capability)...)
 		cfg, err := toStruct(a.Config)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("action %s: config: %w", a.Name, err))

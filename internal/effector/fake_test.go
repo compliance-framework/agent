@@ -31,6 +31,8 @@ type fakePlugin struct {
 	paramsSchema []byte
 	params       []map[string]any // EffectRequest.params of each Apply/Clear (nil when unset)
 	reconcile    func(req *proto.ReconcileRequest) *proto.ReconcileResponse
+	// manifest edits the manifest Describe returns.
+	manifest func(m *proto.Manifest)
 }
 
 func (p *fakePlugin) Params() []map[string]any {
@@ -59,13 +61,17 @@ func (p *fakePlugin) Calls() []string {
 
 func (p *fakePlugin) Describe(context.Context) (*proto.Manifest, error) {
 	p.record("Describe")
-	return &proto.Manifest{Name: "fake", Version: "1.0.0", Capabilities: []*proto.Capability{{
+	m := &proto.Manifest{Name: "fake", Version: "1.0.0", Capabilities: []*proto.Capability{{
 		Effect:         "notify",
 		DefaultOnClear: "resolve",
 		RuleKinds:      []string{"state", "event"},
 		TargetSchemes:  []*proto.TargetScheme{{Name: "slack-channel", ValuePattern: cmp.Or(p.valuePattern, "^#[a-z0-9_-]+$")}},
 		ParamsSchema:   p.paramsSchema,
-	}}}, nil
+	}}}
+	if p.manifest != nil {
+		p.manifest(m)
+	}
+	return m, nil
 }
 
 func (p *fakePlugin) Configure(_ context.Context, _ *proto.ConfigureRequest, helper ef.HelperServer) (*proto.ConfigureResponse, error) {
