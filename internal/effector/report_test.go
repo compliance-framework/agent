@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -390,4 +391,215 @@ func TestRuntime_ResyncKeepsAReportAcceptedDuringItsFetch(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, want, reconciled[len(reconciled)-1]["refs"], "reconciled")
+}
+
+// statelessPoster is a plugin that keeps its state only in refs, as wire-interface.md lets
+// it: an Apply with no "msg" ref posts a message and returns its ref, one with it updates
+// the message and returns no refs. Posts counts the posts.
+type statelessPoster struct {
+	mu    sync.Mutex
+	posts int
+	seen  []string // "generation:msg" of each Apply
+	// block, when set, holds the Apply of that generation until closed.
+	block map[float64]chan struct{}
+}
+
+func (s *statelessPoster) apply(_ context.Context, doc map[string]any) (*proto.Result, error) {
+	gen, _ := doc["generation"].(float64)
+	s.mu.Lock()
+	ch := s.block[gen]
+	s.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+	applied, _ := doc["applied"].(map[string]any)
+	refs, _ := applied["refs"].(map[string]any)
+	msg, _ := refs["msg"].(string)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seen = append(s.seen, strconv.FormatFloat(gen, 'f', -1, 64)+":"+msg)
+	if msg != "" {
+		return &proto.Result{Status: ef.StatusApplied}, nil // updated in place
+	}
+	s.posts++
+	return &proto.Result{Status: ef.StatusApplied, Refs: mustStructAny(map[string]any{"msg": "m" + strconv.Itoa(s.posts)})}, nil
+}
+
+func (s *statelessPoster) Posts() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.posts
+}
+
+func (s *statelessPoster) Seen() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.seen...)
+}
+
+func mustStructAny(m map[string]any) *structpb.Struct {
+	s, err := structpb.NewStruct(m)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+// reportedRef is the "msg" ref of the last report the API accepted for id ("" when none).
+func reportedRef(rep *funcReporter, accepted func(n int) bool, id string) string {
+	msg := ""
+	for i, a := range rep.Attempts() {
+		if a.id == id && accepted(i+1) {
+			if v, ok := a.res.GetRefs().GetFields()["msg"]; ok {
+				msg = v.GetStringValue()
+			}
+		}
+	}
+	return msg
+}
+
+// TestRuntime_RefsReachTheNextCallBeforeTheAPIHasThem: the refs a plugin returns reach the
+// held effect at once, whatever generation is held by then and whether or not the API has
+// accepted the report (X3). A plugin that keeps its state in refs then updates its message
+// rather than posting a second one, and the API ends up with the refs even when the report
+// that carried them was dropped for a newer generation.
+func TestRuntime_RefsReachTheNextCallBeforeTheAPIHasThem(t *testing.T) {
+	const target = "slack-channel:#platform-a"
+
+	t.Run("a newer generation delivered during the call", func(t *testing.T) {
+		sp := &statelessPoster{block: map[float64]chan struct{}{1: make(chan struct{})}}
+		p := &fakePlugin{apply: sp.apply}
+		rep := &funcReporter{}
+		r, _ := newTestRuntime(t, p, rep)
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", target)).Status)
+		waitUntil(t, "g1 running", func() bool { return countPrefix(p.Calls(), "Apply:e1:1") == 1 })
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 2, "activated", "active", target)).Status)
+		close(sp.block[1])
+		waitUntil(t, "g2 applied", func() bool { return len(sp.Seen()) == 2 })
+		assert.Equal(t, []string{"1:", "2:m1"}, sp.Seen(), "Apply(2) gets the refs Apply(1) returned")
+		assert.Equal(t, 1, sp.Posts())
+		// g1's report is dropped (g2 is held); g2's carries g1's refs.
+		waitUntil(t, "g2 reported", func() bool {
+			held, _ := r.Store().Get("e1")
+			return held.AppliedGeneration() == 2
+		})
+		assert.Equal(t, "m1", reportedRef(rep, func(int) bool { return true }, "e1"))
+	})
+
+	t.Run("a newer generation delivered before the API accepted the report", func(t *testing.T) {
+		sp := &statelessPoster{}
+		p := &fakePlugin{apply: sp.apply}
+		var down atomic.Bool
+		down.Store(true)
+		rep := &funcReporter{fn: func(int, string, int64, *proto.Result) error {
+			if down.Load() {
+				return errors.New("503")
+			}
+			return nil
+		}}
+		r, _ := newTestRuntime(t, p, rep)
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", target)).Status)
+		waitUntil(t, "g1 reported once", func() bool { return len(rep.Attempts()) >= 1 })
+		// The API built g2's document without g1's refs: it never accepted g1's report.
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 2, "activated", "active", target)).Status)
+		waitUntil(t, "g2 applied", func() bool { return len(sp.Seen()) == 2 })
+		assert.Equal(t, []string{"1:", "2:m1"}, sp.Seen(), "Apply(2) gets the refs Apply(1) returned")
+		assert.Equal(t, 1, sp.Posts())
+		down.Store(false)
+		waitUntil(t, "g2 accepted", func() bool {
+			held, _ := r.Store().Get("e1")
+			return held.AppliedGeneration() == 2
+		})
+		var last reportAttempt
+		for _, a := range rep.Attempts() {
+			last = a
+		}
+		assert.Equal(t, int64(2), last.gen)
+		assert.Equal(t, "m1", last.res.GetRefs().GetFields()["msg"].GetStringValue(), "the accepted report carries g1's refs")
+	})
+
+	t.Run("a crash replay while the report is pending", func(t *testing.T) {
+		sp := &statelessPoster{}
+		p := &fakePlugin{apply: sp.apply}
+		var down atomic.Bool
+		down.Store(true)
+		rep := &funcReporter{fn: func(int, string, int64, *proto.Result) error {
+			if down.Load() {
+				return errors.New("503")
+			}
+			return nil
+		}}
+		r, l := newTestRuntime(t, p, rep)
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", target)).Status)
+		waitUntil(t, "g1 reported once", func() bool { return len(rep.Attempts()) >= 1 })
+		l.lastProc().Kill() // the restart replays what the agent holds
+		waitUntil(t, "replayed", func() bool { return len(sp.Seen()) == 2 })
+		assert.Equal(t, []string{"1:", "1:m1"}, sp.Seen(), "the replay gets the refs the plugin returned")
+		assert.Equal(t, 1, sp.Posts())
+		down.Store(false)
+		waitUntil(t, "accepted", func() bool {
+			held, _ := r.Store().Get("e1")
+			return held.AppliedGeneration() == 1
+		})
+	})
+
+	t.Run("an asynchronous report for an older generation", func(t *testing.T) {
+		release := make(chan struct{})
+		p := &fakePlugin{apply: func(_ context.Context, doc map[string]any) (*proto.Result, error) {
+			if doc["generation"] == float64(2) {
+				<-release
+			}
+			return &proto.Result{Status: ef.StatusApplied}, nil
+		}}
+		rep := &funcReporter{}
+		r, _ := newTestRuntime(t, p, rep)
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", target)).Status)
+		require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 2, "activated", "active", target)).Status)
+		waitUntil(t, "g2 running", func() bool { return countPrefix(p.Calls(), "Apply:e1:2") == 1 })
+		p.mu.Lock()
+		h := p.helper
+		p.mu.Unlock()
+		_, err := h.ReportStatus(t.Context(), &proto.ReportStatusRequest{EffectId: "e1", Generation: 1,
+			Result: &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"msg": "m1"})}})
+		require.NoError(t, err)
+		held, _ := r.Store().Get("e1")
+		assert.Equal(t, map[string]any{"msg": "m1"}, appliedOf(t, held)["refs"], "merged into the held g2 at once")
+		close(release)
+		waitUntil(t, "g2 accepted", func() bool {
+			held, _ := r.Store().Get("e1")
+			return held.AppliedGeneration() == 2
+		})
+		assert.Equal(t, "m1", reportedRef(rep, func(int) bool { return true }, "e1"), "g2's report carries them")
+	})
+}
+
+// TestStore_ProducedRefsOutliveTheAPIsDocuments: the refs a plugin returned stay on the held
+// effect over a racing fetch's Replace and a newer generation's document that the API built
+// before it accepted them, until a report carrying them is settled.
+func TestStore_ProducedRefsOutliveTheAPIsDocuments(t *testing.T) {
+	const target = "slack-channel:#platform-a"
+	refOf := func(s *Store) any {
+		e, _ := s.Get("e1")
+		refs, _ := appliedOf(t, e)["refs"].(map[string]any)
+		return refs["msg"]
+	}
+	s := NewStore()
+	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 1, "activated", "active", target)))
+	mark := s.Mark() // a full fetch starts, and reads e1 before the API has the refs
+	require.NoError(t, s.MergeProduced("e1", 1, &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"msg": "m1"})}))
+	held, _ := s.Get("e1")
+	assert.Equal(t, int64(1), held.produced)
+	s.Replace([]*Entry{effectDoc("e1", 1, "activated", "active", target)}, mark)
+	assert.Equal(t, "m1", refOf(s), "kept over a fetch that read the effect before (M5)")
+	s.Replace([]*Entry{effectDoc("e1", 1, "activated", "active", target)}, s.Mark())
+	assert.Equal(t, "m1", refOf(s), "kept over a later fetch, the API not having accepted them")
+	held, _ = s.Get("e1")
+	assert.Equal(t, int64(1), held.produced)
+	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 2, "activated", "active", target)))
+	assert.Equal(t, "m1", refOf(s), "merged into the newer generation's document")
+	res, local := s.WithLocal("e1", &proto.Result{Status: ef.StatusApplied})
+	assert.Equal(t, "m1", res.GetRefs().GetFields()["msg"].GetStringValue(), "carried by the next report")
+	s.Settle("e1", local)
+	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 3, "activated", "active", target)))
+	assert.Nil(t, refOf(s), "once settled, the API's document is the record")
 }

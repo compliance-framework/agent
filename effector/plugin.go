@@ -18,6 +18,15 @@
 // folding ("target" and "Target", or an exact duplicate), since parsers disagree on which
 // one wins.
 //
+// Refs and links: the applied block of an effect document carries the refs (merged key by
+// key, a null value removing the key) and the links the plugin returned for the effect from
+// Apply, Clear, Reconcile or ReportStatus, for any generation. The agent merges them into the
+// effect it holds as soon as the plugin returns them, before the API has accepted the
+// report, so the next call for the effect (a newer generation, a replay after a restart,
+// Reconcile) gets them, and it sends them with the effect's next report when that one was
+// dropped for a newer generation. Only an agent restart before the API accepted them loses
+// them: the next agent replays the API's document.
+//
 // Parameter names: a capability's params_schema (Capability.params_schema) must name its
 // properties, at every depth, in lowercase snake_case (layout, on.repeated.text,
 // max_lines). Operators set defaults for them in the agent's config file, whose keys viper

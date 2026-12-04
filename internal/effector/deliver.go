@@ -66,18 +66,33 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 				"plugin", plugin, "effect", e.ID(), "generation", e.Generation())
 			return true
 		}
+		if err == nil {
+			r.produced(e, res) // a result the plugin returned, not the agent's for an error
+		}
 		r.report(e, res)
 		return res.GetStatus() == ef.StatusFailed && !e.IsEvent()
 	}
 }
 
+// produced records a result the plugin returned for e's generation (Store.MergeProduced):
+// its refs and links reach the held entry at once, whatever generation is held by now, and
+// the generation is recorded as produced.
+func (r *Runtime) produced(e *Entry, res *proto.Result) {
+	if err := r.store.MergeProduced(e.ID(), e.Generation(), res); err != nil {
+		r.logger.Warn("Could not keep the plugin's refs on the held effect", "effect", e.ID(), "error", err)
+	}
+}
+
 // report queues a result for the API (see outbox: in order per effect, retried until the
-// API accepts or refuses it), dropping it when a newer generation is held.
+// API accepts or refuses it), dropping it when a newer generation is held. A report carries
+// the refs and links the plugin returned that the API hasn't accepted yet (Store.WithLocal),
+// so those of a dropped report reach the API with the effect's next one.
 func (r *Runtime) report(e *Entry, res *proto.Result) {
 	if held := r.store.Generation(e.ID()); held > e.Generation() {
 		r.logger.Debug("Dropping a report for an older generation", "effect", e.ID(), "generation", e.Generation(), "held", held)
 		return
 	}
+	res, local := r.store.WithLocal(e.ID(), res)
 	log := r.logger.With("effect", e.ID(), "generation", e.Generation(), "action", e.Action(), "status", res.GetStatus())
 	if res.GetStatus() == ef.StatusFailed {
 		log.Warn("Effect failed", "message", res.GetMessage())
@@ -86,10 +101,10 @@ func (r *Runtime) report(e *Entry, res *proto.Result) {
 	}
 	o := r.outbox.Load()
 	if r.opts.Reporter == nil || o == nil {
-		r.accepted(&pendingReport{e: e, res: res, at: time.Now().UTC()})
+		r.accepted(&pendingReport{e: e, res: res, local: local, at: time.Now().UTC()})
 		return
 	}
-	o.submit(e, res)
+	o.submit(e, res, local)
 }
 
 // accepted records a report the API accepted: it is merged into the held entry's applied
@@ -98,6 +113,7 @@ func (r *Runtime) accepted(p *pendingReport) {
 	if err := r.store.MergeApplied(p.e.ID(), p.e.Generation(), p.res, p.at); err != nil {
 		r.logger.Warn("Could not merge the reported status into the held effect", "effect", p.e.ID(), "error", err)
 	}
+	r.store.Settle(p.e.ID(), p.local)
 	if isFinal(p.e, p.res.GetStatus()) {
 		r.store.Remove(p.e.ID(), p.e.Generation())
 	}

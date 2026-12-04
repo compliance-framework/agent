@@ -61,11 +61,15 @@ func (h *helper) ReportStatus(_ context.Context, req *proto.ReportStatusRequest)
 		return nil, status.Errorf(codes.InvalidArgument, "unknown status %q", req.GetResult().GetStatus())
 	}
 	gen := int64(req.GetGeneration())
-	if gen < e.Generation() {
-		return &proto.ReportStatusResponse{}, nil // dropped: an older generation
-	}
 	if gen > e.Generation() {
 		return nil, status.Errorf(codes.InvalidArgument, "generation %d is newer than the held %d", gen, e.Generation())
+	}
+	if err := h.r.store.MergeProduced(e.ID(), gen, req.GetResult()); err != nil {
+		h.r.logger.Warn("Could not keep the plugin's refs on the held effect", "effect", e.ID(), "error", err)
+	}
+	if gen < e.Generation() {
+		// An older generation: not reported, its refs and links go with the next report.
+		return &proto.ReportStatusResponse{}, nil
 	}
 	h.r.report(e, req.GetResult())
 	return &proto.ReportStatusResponse{}, nil

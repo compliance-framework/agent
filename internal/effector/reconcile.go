@@ -69,7 +69,9 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 		if e == nil || o.GetResult() == nil {
 			continue
 		}
-		r.report(e, normalizeResult(cctx, o.GetResult(), nil))
+		res := normalizeResult(cctx, o.GetResult(), nil)
+		r.produced(e, res)
+		r.report(e, res)
 	}
 }
 

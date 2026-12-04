@@ -31,6 +31,10 @@ type Entry struct {
 	// mergeSeq is the store sequence when a report the API accepted was last merged into it
 	// (Store.MergeApplied), to keep it over a full fetch that read the effect before.
 	mergeSeq uint64
+	// produced is the generation of this effect the plugin last returned a result for, in
+	// this process (Store.MergeProduced), whether or not the API has accepted the report
+	// yet: what the plugin has acted on, as AppliedGeneration is what the API accepted.
+	produced int64
 	// wrapped is set when Doc has a top-level "effect" member, in any letter case. Plugins
 	// written to unwrap a whole delivery body would read the target from it, not the one the
 	// agent checked, so checkTarget refuses such a document.

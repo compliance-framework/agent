@@ -29,7 +29,10 @@ var ErrReportRejected = errors.New("effector: status report rejected")
 type pendingReport struct {
 	e   *Entry
 	res *proto.Result
-	at  time.Time
+	// local is the effect's local record res carries (Store.WithLocal), settled once the API
+	// accepts or rejects res.
+	local *proto.Result
+	at    time.Time
 }
 
 // outbox sends status reports, one effect at a time and in order:
@@ -71,8 +74,8 @@ func newOutbox(r *Runtime, ctx context.Context) *outbox {
 }
 
 // submit queues a report for e's generation.
-func (o *outbox) submit(e *Entry, res *proto.Result) {
-	p := &pendingReport{e: e, res: res, at: time.Now().UTC()}
+func (o *outbox) submit(e *Entry, res, local *proto.Result) {
+	p := &pendingReport{e: e, res: res, local: local, at: time.Now().UTC()}
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	if o.closed {
@@ -120,7 +123,7 @@ func coalesce(prev, next *pendingReport) *pendingReport {
 		}
 		res.Refs = &structpb.Struct{Fields: merged}
 	}
-	return &pendingReport{e: win.e, res: res, at: win.at}
+	return &pendingReport{e: win.e, res: res, local: next.local, at: win.at} // next was made last
 }
 
 // take removes and returns the slot's pending report, or removes the slot when there is none.
@@ -178,6 +181,7 @@ func (o *outbox) send(s *outSlot, p *pendingReport) {
 			return
 		case errors.Is(err, ErrReportRejected):
 			log.Error("The API rejected the status report; dropping it", "error", err)
+			r.store.Settle(p.e.ID(), p.local) // not carried into later reports to be rejected again
 			return
 		}
 		log.Error("Failed to report effect status; retrying", "error", err, "retry_in", delay)

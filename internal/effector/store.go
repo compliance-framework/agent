@@ -14,6 +14,7 @@ import (
 
 	"github.com/compliance-framework/agent/effector/proto"
 	sdktypes "github.com/compliance-framework/api/sdk/types"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 // DefaultDroppedTTL is how long the store remembers the generation of an effect it dropped
@@ -27,20 +28,9 @@ const DefaultDroppedTTL = 25 * time.Hour
 // removes the key). A report for an older generation than the applied one only merges refs.
 // The rest of the document is kept byte for byte.
 func (e *Entry) withApplied(gen int64, res *proto.Result, at time.Time) (*Entry, error) {
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(e.Doc, &doc); err != nil {
-		return nil, fmt.Errorf("decode effect document: %w", err)
-	}
-	applied := map[string]any{}
-	if raw, ok := doc["applied"]; ok && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-		dec := json.NewDecoder(bytes.NewReader(raw))
-		dec.UseNumber()
-		if err := dec.Decode(&applied); err != nil {
-			return nil, fmt.Errorf("decode applied: %w", err)
-		}
-		if applied == nil {
-			applied = map[string]any{}
-		}
+	doc, applied, err := e.appliedBlock()
+	if err != nil {
+		return nil, err
 	}
 	if gen >= e.AppliedGeneration() {
 		applied["generation"] = gen
@@ -51,32 +41,56 @@ func (e *Entry) withApplied(gen int64, res *proto.Result, at time.Time) (*Entry,
 			delete(applied, "message")
 		}
 		if len(res.GetLinks()) > 0 {
-			links := make([]sdktypes.EffectLink, 0, len(res.GetLinks()))
-			for _, l := range res.GetLinks() {
-				links = append(links, sdktypes.EffectLink{Rel: l.GetRel(), Href: l.GetHref(), Title: l.GetTitle()})
-			}
-			applied["links"] = links
+			applied["links"] = resultLinks(res)
 		}
 		applied["at"] = at.UTC().Format(time.RFC3339Nano)
 	}
-	if res.GetRefs() != nil {
-		refs, _ := applied["refs"].(map[string]any)
-		if refs == nil {
-			refs = map[string]any{}
+	mergeRefs(applied, res)
+	return e.withAppliedBlock(doc, applied)
+}
+
+// withProduced returns a copy of e with the refs (merged key by key, a null value removes
+// the key) and the links (replaced, when there are some) of a result the plugin produced,
+// for any generation, and its applied status left alone: the API's until it accepts the
+// report. e itself when the result has neither.
+func (e *Entry) withProduced(res *proto.Result) (*Entry, error) {
+	if res.GetRefs() == nil && len(res.GetLinks()) == 0 {
+		return e, nil
+	}
+	doc, applied, err := e.appliedBlock()
+	if err != nil {
+		return nil, err
+	}
+	if len(res.GetLinks()) > 0 {
+		applied["links"] = resultLinks(res)
+	}
+	mergeRefs(applied, res)
+	return e.withAppliedBlock(doc, applied)
+}
+
+// appliedBlock decodes e's document and its applied block (empty when absent).
+func (e *Entry) appliedBlock() (map[string]json.RawMessage, map[string]any, error) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(e.Doc, &doc); err != nil {
+		return nil, nil, fmt.Errorf("decode effect document: %w", err)
+	}
+	applied := map[string]any{}
+	if raw, ok := doc["applied"]; ok && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		if err := dec.Decode(&applied); err != nil {
+			return nil, nil, fmt.Errorf("decode applied: %w", err)
 		}
-		for k, v := range res.GetRefs().AsMap() {
-			if v == nil {
-				delete(refs, k)
-				continue
-			}
-			refs[k] = v
-		}
-		if len(refs) > 0 {
-			applied["refs"] = refs
-		} else {
-			delete(applied, "refs")
+		if applied == nil {
+			applied = map[string]any{}
 		}
 	}
+	return doc, applied, nil
+}
+
+// withAppliedBlock re-encodes doc with applied as its applied block, keeping what the
+// store and the target check know about e.
+func (e *Entry) withAppliedBlock(doc map[string]json.RawMessage, applied map[string]any) (*Entry, error) {
 	raw, err := json.Marshal(applied)
 	if err != nil {
 		return nil, fmt.Errorf("encode applied: %w", err)
@@ -91,11 +105,44 @@ func (e *Entry) withApplied(gen int64, res *proto.Result, at time.Time) (*Entry,
 		return nil, err
 	}
 	next.seq = e.seq
+	next.produced = e.produced
 	// Re-encoding through a map drops exact duplicate keys: a document refused for them, or
 	// for a wrapper, stays refused after a merge.
 	next.ambiguous = next.ambiguous || e.ambiguous
 	next.wrapped = next.wrapped || e.wrapped
 	return next, nil
+}
+
+// mergeRefs merges res's refs into applied["refs"] key by key; a null value removes the key.
+func mergeRefs(applied map[string]any, res *proto.Result) {
+	if res.GetRefs() == nil {
+		return
+	}
+	refs, _ := applied["refs"].(map[string]any)
+	if refs == nil {
+		refs = map[string]any{}
+	}
+	for k, v := range res.GetRefs().AsMap() {
+		if v == nil {
+			delete(refs, k)
+			continue
+		}
+		refs[k] = v
+	}
+	if len(refs) > 0 {
+		applied["refs"] = refs
+	} else {
+		delete(applied, "refs")
+	}
+}
+
+// resultLinks is res's links as the API stores them.
+func resultLinks(res *proto.Result) []sdktypes.EffectLink {
+	links := make([]sdktypes.EffectLink, 0, len(res.GetLinks()))
+	for _, l := range res.GetLinks() {
+		links = append(links, sdktypes.EffectLink{Rel: l.GetRel(), Href: l.GetHref(), Title: l.GetTitle()})
+	}
+	return links
 }
 
 // Offer is the outcome of offering a delivered generation to the store.
@@ -124,6 +171,11 @@ type Store struct {
 	// when, so deliveries at or below it are answered 409.
 	dropped   map[string]droppedGen
 	lastPrune time.Time
+	// local holds, per effect, the refs and links the plugin returned in this process that no
+	// report the API accepted has confirmed yet (MergeProduced): they are merged into every
+	// newer document of the effect stored meanwhile (Offer, Replace), and sent with its next
+	// report (WithLocal) until the API accepts one (Settle).
+	local map[string]*proto.Result
 }
 
 type droppedGen struct {
@@ -133,7 +185,7 @@ type droppedGen struct {
 
 // NewStore returns an empty store.
 func NewStore() *Store {
-	return &Store{entries: map[string]*Entry{}, dropped: map[string]droppedGen{}}
+	return &Store{entries: map[string]*Entry{}, dropped: map[string]droppedGen{}, local: map[string]*proto.Result{}}
 }
 
 func (s *Store) now() time.Time {
@@ -194,6 +246,10 @@ func (s *Store) Offer(e *Entry) Offer {
 			return OfferDuplicate
 		}
 	}
+	if cur, ok := s.entries[e.ID()]; ok {
+		e.produced = cur.produced
+	}
+	e = s.withLocalLocked(e)
 	s.seq++
 	e.seq = s.seq
 	s.entries[e.ID()] = e
@@ -224,6 +280,7 @@ func (s *Store) Remove(id string, gen int64) {
 	defer s.mu.Unlock()
 	if e, ok := s.entries[id]; ok && e.Generation() == gen {
 		delete(s.entries, id)
+		delete(s.local, id)
 		s.pruneLocked()
 		if d, ok := s.dropped[id]; !ok || d.gen <= gen {
 			s.dropped[id] = droppedGen{gen: gen, at: s.now()}
@@ -249,6 +306,101 @@ func (s *Store) MergeApplied(id string, gen int64, res *proto.Result, at time.Ti
 	next.mergeSeq = s.seq
 	s.entries[id] = next
 	return nil
+}
+
+// MergeProduced records a result the plugin returned for generation gen of effect id, at
+// once, whatever generation is held now: its refs and links are merged into the held entry
+// (Entry.withProduced) and kept as the effect's local record, so the next call for the
+// effect (a newer generation, a replay after a crash, Reconcile) gets them whether or not
+// the API has accepted the report, even when the API built the newer generation's document
+// before it did (Offer, Replace). When gen is the held generation, it is recorded as
+// produced. Like MergeApplied, the merge survives a full fetch that read the effect before
+// it (Replace).
+func (s *Store) MergeProduced(id string, gen int64, res *proto.Result) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cur, ok := s.entries[id]
+	if !ok {
+		return nil
+	}
+	next, err := cur.withProduced(res)
+	if err != nil {
+		return err
+	}
+	if next != cur {
+		s.seq++
+		next.mergeSeq = s.seq
+		s.local[id] = overResult(s.local[id], &proto.Result{Refs: res.GetRefs(), Links: res.GetLinks()})
+	}
+	if gen == cur.Generation() {
+		if next == cur {
+			c := *cur
+			next = &c
+		}
+		next.produced = max(next.produced, gen)
+	}
+	s.entries[id] = next
+	return nil
+}
+
+// withLocalLocked returns e with the effect's local record merged in (e itself when there is
+// none). s.mu is held.
+func (s *Store) withLocalLocked(e *Entry) *Entry {
+	l := s.local[e.ID()]
+	if l == nil {
+		return e
+	}
+	next, err := e.withProduced(l)
+	if err != nil {
+		return e // ParseEntry decoded the document already: not expected
+	}
+	return next
+}
+
+// WithLocal returns res with effect id's local record under its own (res's refs win key by
+// key; its links, when it has some), for a report, and the record it used, to pass to
+// Settle once the API has answered.
+func (s *Store) WithLocal(id string, res *proto.Result) (*proto.Result, *proto.Result) {
+	s.mu.RLock()
+	l := s.local[id]
+	s.mu.RUnlock()
+	return overResult(l, res), l
+}
+
+// Settle forgets effect id's local record once the API has accepted (or refused for good) a
+// report that carried it: l, as WithLocal returned it. A record changed since is kept.
+func (s *Store) Settle(id string, l *proto.Result) {
+	if l == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.local[id] == l {
+		delete(s.local, id)
+	}
+}
+
+// overResult is next with prev's refs and links under its own: next's refs win key by key,
+// and its links when it has some. A new result unless prev is nil.
+func overResult(prev, next *proto.Result) *proto.Result {
+	if prev == nil {
+		return next
+	}
+	out := &proto.Result{Status: next.GetStatus(), Message: next.GetMessage(), Links: next.GetLinks(), Refs: next.GetRefs()}
+	if len(out.Links) == 0 {
+		out.Links = prev.GetLinks()
+	}
+	if prev.GetRefs() != nil {
+		merged := map[string]*structpb.Value{}
+		for k, v := range prev.GetRefs().GetFields() {
+			merged[k] = v
+		}
+		for k, v := range next.GetRefs().GetFields() {
+			merged[k] = v
+		}
+		out.Refs = &structpb.Struct{Fields: merged}
+	}
+	return out
 }
 
 // Mark returns the store's sequence, to pass to Replace after a full fetch.
@@ -277,7 +429,12 @@ func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
 			next[e.ID()] = cur
 			continue
 		}
-		if prev, ok := s.entries[e.ID()]; !ok || prev.Generation() != e.Generation() {
+		prev, held := s.entries[e.ID()]
+		if held {
+			e.produced = max(e.produced, prev.produced) // what the plugin has acted on stays known
+		}
+		e = s.withLocalLocked(e)
+		if !held || prev.Generation() != e.Generation() {
 			changed = append(changed, e)
 		}
 		s.seq++
@@ -287,6 +444,11 @@ func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
 	for id, cur := range s.entries {
 		if _, ok := next[id]; !ok && cur.seq > mark {
 			next[id] = cur
+		}
+	}
+	for id := range s.local {
+		if _, ok := next[id]; !ok {
+			delete(s.local, id)
 		}
 	}
 	s.entries = next
