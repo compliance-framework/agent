@@ -1,0 +1,4 @@
+lisa-design:
+- S1: Runtime.StopAccepting only sets closing (and ready=false) under bgMu, never Runtime.mu: a config change draining under mu must not delay refusing deliveries. Queues are not paused there: Accept, Resync, onRestart and the reconcile timers already check closing, and Shutdown's stopPlugin pauses and drains each queue.
+- S1: beginShutdownEffectors runs at the signal on both runDaemon signal paths; Shutdown runs in a goroutine with effectorShutdownTimeout and runDaemon waits for it after the cron wait (total = max of the two, not the sum). shutdownEffectors stays as begin+wait for other callers.
+- S2: applyEffectors passes context.WithoutCancel(ctx) to Runtime.Apply and Shutdown only; plugin source resolution keeps ctx so a pending change can still cancel a download.
