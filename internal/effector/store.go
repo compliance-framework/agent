@@ -167,8 +167,9 @@ type Store struct {
 	mu      sync.RWMutex
 	entries map[string]*Entry
 	seq     uint64
-	// dropped remembers, per effect dropped after a final status, the generation dropped and
-	// when, so deliveries at or below it are answered 409.
+	// dropped remembers, per effect dropped after a final status, the generation dropped,
+	// when, and the store sequence then, so deliveries at or below it are answered 409, and a
+	// fetch that started before the drop doesn't bring it back.
 	dropped   map[string]droppedGen
 	lastPrune time.Time
 	// local holds, per effect, the refs and links the plugin returned in this process that no
@@ -181,6 +182,7 @@ type Store struct {
 type droppedGen struct {
 	gen int64
 	at  time.Time
+	seq uint64 // the store's sequence at the drop (compared with a fetch's Mark)
 }
 
 // NewStore returns an empty store.
@@ -283,7 +285,8 @@ func (s *Store) Remove(id string, gen int64) {
 		delete(s.local, id)
 		s.pruneLocked()
 		if d, ok := s.dropped[id]; !ok || d.gen <= gen {
-			s.dropped[id] = droppedGen{gen: gen, at: s.now()}
+			s.seq++
+			s.dropped[id] = droppedGen{gen: gen, at: s.now(), seq: s.seq}
 		}
 	}
 }
@@ -414,8 +417,12 @@ func (s *Store) Mark() uint64 {
 // Entries stored after mark (deliveries that raced the fetch), or with a report merged
 // after it (the fetch may have read the effect before the API accepted the report), win
 // over fetched ones of a lower or equal generation; only a delivery after mark keeps an
-// entry the fetch doesn't have. It returns the entries that are new or changed generation
-// compared to what was held before.
+// entry the fetch doesn't have. An effect dropped after mark, at the fetched generation or
+// higher, stays dropped: the fetch may have read it before the API took the final status.
+// One dropped before mark is held again, and its drop forgotten: the API still held it
+// after the drop (the drop followed a 404 that didn't come from the API's effect route, a
+// proxy's or an instance's mid-rollout). It returns the entries that are new or changed
+// generation compared to what was held before.
 func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -423,7 +430,10 @@ func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
 	var changed []*Entry
 	for _, e := range fetched {
 		if s.droppedAtLocked(e.ID(), e.Generation()) {
-			continue // dropped after a final status the fetch raced
+			if s.dropped[e.ID()].seq > mark {
+				continue // dropped after a final status the fetch raced
+			}
+			delete(s.dropped, e.ID())
 		}
 		if cur, ok := s.entries[e.ID()]; ok && max(cur.seq, cur.mergeSeq) > mark && cur.Generation() >= e.Generation() {
 			next[e.ID()] = cur

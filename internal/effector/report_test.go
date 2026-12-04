@@ -153,13 +153,14 @@ func TestStore_RemembersDroppedGenerations(t *testing.T) {
 	s := NewStore()
 	s.Now = func() time.Time { return now }
 	s.Offer(effectDoc("e1", 3, "cleared", "inactive", "x:y"))
+	mark := s.Mark() // a fetch starts
 	s.Remove("e1", 3)
 	for _, gen := range []int64{2, 3} {
 		if got := s.Offer(effectDoc("e1", gen, "cleared", "inactive", "x:y")); got != OfferStale {
 			t.Fatalf("gen %d after drop: %v, want stale", gen, got)
 		}
 	}
-	if s.Replace([]*Entry{effectDoc("e1", 3, "cleared", "inactive", "x:y")}, s.Mark()); s.Len() != 0 {
+	if s.Replace([]*Entry{effectDoc("e1", 3, "cleared", "inactive", "x:y")}, mark); s.Len() != 0 {
 		t.Fatal("a fetch racing the drop brought the effect back")
 	}
 	now = now.Add(26 * time.Hour)
@@ -177,6 +178,36 @@ func TestStore_RemembersDroppedGenerations(t *testing.T) {
 	if got := r.Accept(effectDoc("e9", 2, "cleared", "inactive", "slack-channel:#platform-a")); got.Status != http.StatusConflict {
 		t.Fatalf("redelivery of a dropped generation: %+v", got)
 	}
+}
+
+// TestRuntime_AFetchAfterADropHoldsWhatTheAPIStillHolds: a 404 on a status report drops
+// the effect, though here the API still holds it (a 404 from a proxy, or from an API
+// instance mid-rollout). A fetch that starts after the drop holds and applies it again,
+// and forgets the drop, so a redelivery isn't refused. Only a fetch that started before
+// the drop skips it (TestStore_RemembersDroppedGenerations) (Z1).
+func TestRuntime_AFetchAfterADropHoldsWhatTheAPIStillHolds(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t), answers: map[string][]int{"e1": {http.StatusNotFound}}}
+	p := &fakePlugin{}
+	r, _ := newAPIRuntime(t, p, f, Options{SkipListenerForTests: true})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+	f.mu.Lock()
+	f.effects = []map[string]any{apiEffect("e1", 1, 0, "activated", "active")}
+	f.mu.Unlock()
+
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "dropped on the 404", func() bool {
+		_, held := r.Store().Get("e1")
+		return !held && countPrefix(f.Statuses(), "e1:1:applied") == 1
+	})
+	r.Resync()
+	waitUntil(t, "held and applied again", func() bool {
+		e, held := r.Store().Get("e1")
+		return held && !e.Behind()
+	})
+	assert.Equal(t, 2, countPrefix(p.Calls(), "Apply:e1:1"))
+	assert.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a")),
+		"a redelivery is a duplicate, not refused as dropped")
 }
 
 // reports for one effect are sent in order; one made while another is in flight
