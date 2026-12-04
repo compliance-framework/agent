@@ -244,3 +244,38 @@ func TestRuntime_WrappedEffectDocumentsAreRefused(t *testing.T) {
 	_, held := r.Store().Get("e-fetched")
 	assert.True(t, held, "the refused fetched effect stays held, so the held digest matches the API's")
 }
+
+// TestRuntime_RefusedDeliveriesKeepTheHeldDigest: a delivery refused for its target (403) or
+// its action (410) is still held, without being queued, as the API keeps holding it: the
+// heartbeat's held digest stays equal to the API's, so it asks for no resync, and the plugin
+// is never called for it.
+func TestRuntime_RefusedDeliveriesKeepTheHeldDigest(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	f.effects = []map[string]any{apiEffect("e-ok", 1, 1, "activated", "active")}
+	p := &fakePlugin{}
+	r, _ := newAPIRuntime(t, p, f, Options{Reporter: &recordingReporter{}})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+
+	excluded := effectDoc("e-excluded", 3, "activated", "active", "slack-channel:#platform-exec")
+	unknown := effectDoc("e-unknown", 2, "activated", "active", "slack-channel:#platform-a")
+	unknown.Effect.Action.EffectorAction = "removed-action"
+	assert.Equal(t, http.StatusForbidden, r.Accept(excluded).Status)
+	assert.Equal(t, http.StatusGone, r.Accept(unknown).Status)
+
+	apiHeld := HeldDigest(func(yield func(string, int64)) {
+		yield("e-excluded", 3)
+		yield("e-ok", 1)
+		yield("e-unknown", 2)
+	})
+	block := r.HeartbeatBlock()
+	require.NotNil(t, block)
+	assert.Equal(t, apiHeld, block.HeldDigest, "the held set is the API's")
+	time.Sleep(20 * time.Millisecond)
+	calls := p.Calls()
+	assert.Zero(t, countPrefix(calls, "Apply:e-excluded"), "calls = %v", calls)
+	assert.Zero(t, countPrefix(calls, "Apply:e-unknown"), "calls = %v", calls)
+	for _, e := range r.entriesFor("slack") {
+		assert.Equal(t, "e-ok", e.ID(), "a refused effect is never given to the plugin")
+	}
+}

@@ -347,6 +347,5 @@ func TestRuntime_ConfigChangeRestartChecksTargetValues(t *testing.T) {
 	assert.Equal(t, refused, r.Accept(effectDoc("bad2", 1, "activated", "active", "slack-channel:#platform-A.b")))
 	waitUntil(t, "the queued delivery applied", func() bool { return countPrefix(rep.Reports(), "ok:1:applied") == 1 })
 	assert.Zero(t, countPrefix(rep.Reports(), "bad"), "reports = %v", rep.Reports())
-	_, held := r.Store().Get("bad")
-	assert.False(t, held)
+	assert.Zero(t, countPrefix(p.Calls(), "Apply:bad"), "calls = %v", p.Calls())
 }

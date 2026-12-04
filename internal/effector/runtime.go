@@ -428,17 +428,20 @@ func (r *Runtime) pluginOf(action string) (*ActionSpec, *pluginRT, bool) {
 
 // Accept checks a delivered effect against the registry (410), the action's targets (403),
 // the plugin's availability (503) and the held generation (409), then stores and queues it
-// (202). A duplicate of the held generation is answered 202 without queuing.
+// (202). A duplicate of the held generation is answered 202 without queuing. A 410 or 403
+// is held without queuing (holdRefused).
 func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	if r.closing.Load() {
 		return DeliveryOutcome{http.StatusServiceUnavailable, "shutting-down"}
 	}
 	a, rt, ok := r.pluginOf(e.Action())
 	if !ok {
+		r.holdRefused(e)
 		return DeliveryOutcome{http.StatusGone, "unknown-action"}
 	}
 	manifest := r.manifestOf(a.Plugin, rt)
 	if reason := r.checkTargetWith(a, e, manifest); reason != "" {
+		r.holdRefused(e)
 		return DeliveryOutcome{http.StatusForbidden, reason}
 	}
 	if manifest == nil {
@@ -457,6 +460,16 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	r.updateHeld()
 	rt.q.Enqueue(Task{EffectID: e.ID(), Generation: e.Generation()})
 	return DeliveryOutcome{Status: http.StatusAccepted}
+}
+
+// holdRefused stores a refused delivery without queuing it, as a fetch holds a refused
+// effect: the API keeps holding it, so the held digest still matches the API's instead of
+// forcing a full resync for every refused generation. Nothing calls the plugin for it:
+// execFor and entriesFor refuse it too.
+func (r *Runtime) holdRefused(e *Entry) {
+	if r.store.Offer(e) == OfferStored {
+		r.updateHeld()
+	}
 }
 
 // Reasons checkTarget refuses an effect's target for (403 to a delivery).

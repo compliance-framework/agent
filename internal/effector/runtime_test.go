@@ -70,7 +70,7 @@ func TestRuntime_AcceptOutcomes(t *testing.T) {
 		assert.Equal(t, DeliveryOutcome{tc.status, tc.reason}, got, tc.name)
 	}
 	assert.Equal(t, int64(2), r.Store().Generation("e1"))
-	assert.Equal(t, 2, r.Store().Len())
+	assert.Equal(t, 8, r.Store().Len(), "the refused deliveries are held too (holdRefused)")
 
 	r.sup.Stop("slack")
 	assert.Equal(t, http.StatusServiceUnavailable, r.Accept(effectDoc("e6", 1, "activated", "active", "slack-channel:#platform-a")).Status)
