@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 	"strconv"
 	"sync"
@@ -66,6 +67,47 @@ func (e *Entry) withProduced(res *proto.Result) (*Entry, error) {
 	}
 	mergeRefs(applied, res)
 	return e.withAppliedBlock(doc, applied)
+}
+
+// reflects reports whether e's applied block has the refs and links of res: each of its
+// refs with an equal value (a null one absent), and its links, when it has some. Values are
+// compared as JSON, so a number the API encodes differently (2 and 2.0) is equal.
+func (e *Entry) reflects(res *proto.Result) bool {
+	_, applied, err := e.appliedBlock()
+	if err != nil {
+		return false
+	}
+	if res.GetRefs() != nil {
+		var have, want map[string]any
+		if !asJSON(applied["refs"], &have) || !asJSON(res.GetRefs().AsMap(), &want) {
+			return false
+		}
+		for k, v := range want {
+			got, ok := have[k]
+			if v == nil {
+				if ok {
+					return false
+				}
+				continue
+			}
+			if !ok || !reflect.DeepEqual(got, v) {
+				return false
+			}
+		}
+	}
+	if len(res.GetLinks()) > 0 {
+		var have []sdktypes.EffectLink
+		if !asJSON(applied["links"], &have) || !slices.Equal(have, resultLinks(res)) {
+			return false
+		}
+	}
+	return true
+}
+
+// asJSON decodes v's JSON encoding into out, so values compare as plain JSON values.
+func asJSON(v, out any) bool {
+	raw, err := json.Marshal(v)
+	return err == nil && json.Unmarshal(raw, out) == nil
 }
 
 // appliedBlock decodes e's document and its applied block (empty when absent).
@@ -173,20 +215,20 @@ type Store struct {
 	dropped   map[string]droppedGen
 	lastPrune time.Time
 	// local holds, per effect, the refs and links the plugin returned in this process
-	// (MergeProduced) until a document from the API reflects them: they are merged into every
+	// (MergeProduced) until a document from the API has them: they are merged into every
 	// document of the effect stored meanwhile (Offer, Replace), the API's accepting the
 	// report that carried them notwithstanding, since it may have built a document before it
 	// did, and sent with each of its reports (WithLocal).
 	local map[string]*localRecord
 }
 
-// localRecord is an effect's local record: the refs and links the plugin returned, and the
-// newest generation it returned them for. A document from the API whose applied block is at
-// that generation or newer was built after the API accepted a report for it, which carried
-// them (WithLocal), so it reflects them.
+// localRecord is an effect's local record: the refs and links the plugin returned. A
+// document from the API reflects it when its applied block has them (Entry.reflects). Its
+// generation can't tell: a call that runs a generation again (a retry, a replay after a
+// crash, a call a configuration change owes after a restart) returns refs while the API
+// already has a status for that generation, from an earlier report.
 type localRecord struct {
 	res *proto.Result
-	gen int64
 }
 
 type droppedGen struct {
@@ -347,7 +389,7 @@ func (s *Store) MergeProduced(id string, gen int64, res *proto.Result) error {
 		if rec == nil {
 			rec = &localRecord{}
 		}
-		s.local[id] = &localRecord{res: overResult(rec.res, &proto.Result{Refs: res.GetRefs(), Links: res.GetLinks()}), gen: max(rec.gen, gen)}
+		s.local[id] = &localRecord{res: overResult(rec.res, &proto.Result{Refs: res.GetRefs(), Links: res.GetLinks()})}
 	}
 	if gen == cur.Generation() {
 		if next == cur {
@@ -361,15 +403,15 @@ func (s *Store) MergeProduced(id string, gen int64, res *proto.Result) error {
 }
 
 // withLocalLocked returns e, a document from the API, with the effect's local record merged
-// in (e itself when there is none). A document whose applied block is at the record's
-// generation or newer reflects the record, which is forgotten: the API's document is the
-// record from then on. s.mu is held.
+// in (e itself when there is none). A document that already has the record's refs and links
+// reflects it, and the record is forgotten: the API's document is the record from then on.
+// s.mu is held.
 func (s *Store) withLocalLocked(e *Entry) *Entry {
 	l := s.local[e.ID()]
 	if l == nil {
 		return e
 	}
-	if e.AppliedGeneration() >= l.gen {
+	if e.reflects(l.res) {
 		delete(s.local, e.ID())
 		return e
 	}

@@ -634,7 +634,7 @@ func TestStore_ProducedRefsOutliveTheAPIsDocuments(t *testing.T) {
 	require.NoError(t, s.MergeApplied("e1", 2, res, time.Now()))
 	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 3, "activated", "active", target)))
 	assert.Equal(t, "m1", refOf(s), "merged into a document the API built before it accepted them")
-	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 4, "activated", "active", target), 1, map[string]any{"msg": "m1"})))
+	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 4, "activated", "active", target), 1, ef.StatusApplied, map[string]any{"msg": "m1"})))
 	assert.Equal(t, "m1", refOf(s), "a document reflecting a report for generation 1")
 	require.Equal(t, OfferStored, s.Offer(effectDoc("e1", 5, "activated", "active", target)))
 	assert.Nil(t, refOf(s), "once a document reflected them, the API's document is the record")
@@ -650,13 +650,17 @@ func TestStore_ProducedRefsOutliveTheAPIsDocuments(t *testing.T) {
 	assert.Nil(t, res.GetRefs())
 }
 
-// withAppliedDoc is e's document with an applied block at generation gen with refs, as the
-// API builds it once it has accepted a report for gen.
-func withAppliedDoc(t *testing.T, e *Entry, gen int64, refs map[string]any) *Entry {
+// withAppliedDoc is e's document with an applied block at generation gen with status and
+// refs (none when nil), as the API builds it once it has accepted a report for gen.
+func withAppliedDoc(t *testing.T, e *Entry, gen int64, status string, refs map[string]any) *Entry {
 	t.Helper()
 	var doc map[string]any
 	require.NoError(t, json.Unmarshal(e.Doc, &doc))
-	doc["applied"] = map[string]any{"generation": gen, "status": ef.StatusApplied, "refs": refs}
+	applied := map[string]any{"generation": gen, "status": status}
+	if refs != nil {
+		applied["refs"] = refs
+	}
+	doc["applied"] = applied
 	raw, err := json.Marshal(doc)
 	require.NoError(t, err)
 	out, err := ParseEntry(raw)
@@ -685,10 +689,105 @@ func TestRuntime_RefsSurviveADocumentBuiltBeforeTheAccept(t *testing.T) {
 	assert.Equal(t, 1, sp.Posts())
 
 	// Once a document from the API reflects them, the API's document is the record.
-	require.Equal(t, http.StatusAccepted, r.Accept(withAppliedDoc(t, effectDoc("e1", 3, "updated", "active", target), 2, map[string]any{"msg": "m1"})).Status)
+	require.Equal(t, http.StatusAccepted, r.Accept(withAppliedDoc(t, effectDoc("e1", 3, "updated", "active", target), 2, ef.StatusApplied, map[string]any{"msg": "m1"})).Status)
 	waitUntil(t, "g3 applied", func() bool { return len(sp.Seen()) == 3 })
 	assert.Equal(t, "3:m1", sp.Seen()[2])
 	_, local := r.Store().WithLocal("e1", &proto.Result{})
 	assert.Nil(t, local, "the record is forgotten once reflected")
 	assert.Equal(t, 1, sp.Posts())
+}
+
+// TestStore_RefsOfARerunOutliveTheGenerationsEarlierStatus: a call that runs a generation
+// the API already has a status for (a retry after a failure, a replay after a crash, a call
+// a configuration change owed after a restart) returns refs. A document the API built
+// before it accepted the report carrying them has an applied block at that generation, but
+// not the refs: they are merged into it, over a fetch and a newer generation's document,
+// until a document has them.
+func TestStore_RefsOfARerunOutliveTheGenerationsEarlierStatus(t *testing.T) {
+	const target = "slack-channel:#platform-a"
+	refOf := func(s *Store) any {
+		e, _ := s.Get("e1")
+		refs, _ := appliedOf(t, e)["refs"].(map[string]any)
+		return refs["msg"]
+	}
+	failed1 := func(gen int64) *Entry { // built before the API accepted the rerun's report
+		return withAppliedDoc(t, effectDoc("e1", gen, "activated", "active", target), 1, ef.StatusFailed, nil)
+	}
+	s := NewStore()
+	require.Equal(t, OfferStored, s.Offer(failed1(1)))
+	require.NoError(t, s.MergeProduced("e1", 1, &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"msg": "m1", "n": 2})}))
+	s.Replace([]*Entry{failed1(1)}, s.Mark())
+	assert.Equal(t, "m1", refOf(s), "merged into a fetch that read the earlier status")
+	require.Equal(t, OfferStored, s.Offer(failed1(2)))
+	assert.Equal(t, "m1", refOf(s), "merged into a newer generation's document with the earlier status")
+
+	// A document with some of the refs doesn't reflect them; one with all of them does,
+	// whatever its generation or status, its numbers as the API encodes them included.
+	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 3, "activated", "active", target), 1, ef.StatusFailed, map[string]any{"msg": "m1"})))
+	_, local := s.WithLocal("e1", &proto.Result{})
+	require.NotNil(t, local, "n is missing")
+	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 4, "activated", "active", target), 2, ef.StatusApplied, map[string]any{"msg": "m1", "n": json.Number("2.0")})))
+	_, local = s.WithLocal("e1", &proto.Result{})
+	assert.Nil(t, local, "forgotten once reflected")
+
+	// A null ref (a removed key) is reflected by the key's absence.
+	require.NoError(t, s.MergeProduced("e1", 4, &proto.Result{Status: ef.StatusApplied, Refs: mustStruct(t, map[string]any{"msg": nil})}))
+	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 5, "activated", "active", target), 4, ef.StatusApplied, map[string]any{"msg": "m1", "n": 2})))
+	assert.Nil(t, refOf(s), "the removal is merged into a document that still has the key")
+	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 6, "activated", "active", target), 4, ef.StatusApplied, map[string]any{"n": 2})))
+	_, local = s.WithLocal("e1", &proto.Result{})
+	assert.Nil(t, local, "forgotten once the key is gone")
+
+	// Links: reflected when the document has the same ones.
+	links := []*proto.Link{{Rel: "message", Href: "https://example.test/m6", Title: "m6"}}
+	require.NoError(t, s.MergeProduced("e1", 6, &proto.Result{Status: ef.StatusApplied, Links: links}))
+	require.Equal(t, OfferStored, s.Offer(withAppliedDoc(t, effectDoc("e1", 7, "activated", "active", target), 6, ef.StatusApplied, map[string]any{"n": 2})))
+	_, local = s.WithLocal("e1", &proto.Result{})
+	require.NotNil(t, local, "the links are missing")
+	reflected := withAppliedDoc(t, effectDoc("e1", 8, "activated", "active", target), 6, ef.StatusApplied, map[string]any{"n": 2})
+	reflected, err := reflected.withApplied(6, &proto.Result{Status: ef.StatusApplied, Links: links}, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, OfferStored, s.Offer(reflected))
+	_, local = s.WithLocal("e1", &proto.Result{})
+	assert.Nil(t, local, "forgotten once the document has the links")
+}
+
+// TestRuntime_RefsOfARetrySurviveADocumentBuiltBeforeTheAccept: Apply(1) fails and the API
+// accepts that status. The retry posts and returns refs, but its report is still pending
+// when the API delivers generation 2, built before it accepted that report: its applied
+// block is generation 1's failure. Apply(2) still gets the retry's refs, and the plugin
+// keeping its state only in refs posts once.
+func TestRuntime_RefsOfARetrySurviveADocumentBuiltBeforeTheAccept(t *testing.T) {
+	const target = "slack-channel:#platform-a"
+	sp := &statelessPoster{}
+	var calls atomic.Int32
+	p := &fakePlugin{apply: func(ctx context.Context, doc map[string]any) (*proto.Result, error) {
+		if calls.Add(1) == 1 {
+			return &proto.Result{Status: ef.StatusFailed, Message: "slack is down"}, nil
+		}
+		return sp.apply(ctx, doc)
+	}}
+	var down atomic.Bool
+	down.Store(true)
+	rep := &funcReporter{fn: func(_ int, _ string, _ int64, res *proto.Result) error {
+		if res.GetStatus() == ef.StatusApplied && down.Load() {
+			return errors.New("503")
+		}
+		return nil
+	}}
+	r, _ := newTestRuntime(t, p, rep)
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("e1", 1, "activated", "active", target)).Status)
+	waitUntil(t, "the retry posted", func() bool { return sp.Posts() == 1 })
+	waitUntil(t, "its report attempted", func() bool {
+		return reportedRef(rep, func(int) bool { return true }, "e1") == "m1"
+	})
+	require.Equal(t, http.StatusAccepted, r.Accept(withAppliedDoc(t, effectDoc("e1", 2, "updated", "active", target), 1, ef.StatusFailed, nil)).Status)
+	waitUntil(t, "g2 applied", func() bool { return len(sp.Seen()) == 2 })
+	assert.Equal(t, []string{"1:", "2:m1"}, sp.Seen(), "Apply(2) gets the refs the retry returned")
+	assert.Equal(t, 1, sp.Posts())
+	down.Store(false)
+	waitUntil(t, "g2 accepted", func() bool {
+		held, _ := r.Store().Get("e1")
+		return held.AppliedGeneration() == 2
+	})
 }
