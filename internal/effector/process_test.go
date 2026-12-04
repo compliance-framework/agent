@@ -14,6 +14,9 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 // buildFakePlugin builds testdata/fakeplugin, a real go-plugin effector binary.
@@ -176,4 +179,67 @@ func TestRuntime_RealPluginCrashRestartReplay(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	assert.Zero(t, countPrefix(rep.Reports(), "e1:3:failed"), "the crash is not the effect's failure: %v", rep.Reports())
+}
+
+// secretHelper is a helper whose ListEffects returns action config with a secret in it, as
+// the runtime's does once ${env:} references are resolved.
+type secretHelper struct{ nopHelper }
+
+func (secretHelper) ListEffects(context.Context, *proto.ListEffectsRequest) (*proto.ListEffectsResponse, error) {
+	cfg, _ := structpb.NewStruct(map[string]any{"webhook_secret": "s3cr3t"})
+	return &proto.ListEffectsResponse{Effects: []*proto.EffectRequest{{Action: "notify-platform", ActionConfig: cfg}}}, nil
+}
+
+// TestGoPluginLauncher_OtherProcessesCantCallThePluginOrTheHelper: the plugin's socket and
+// the helper's are files any process running as the agent's user can open, so a client
+// other than the agent connecting to either is refused (go-plugin's AutoMTLS): it can't
+// call the plugin's Apply on a target the agent refuses, nor read the action config from
+// the helper's ListEffects. The agent's own client works.
+func TestGoPluginLauncher_OtherProcessesCantCallThePluginOrTheHelper(t *testing.T) {
+	sockets, err := os.MkdirTemp("", "x4") // short: a Unix socket path is limited to ~100 bytes
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = os.RemoveAll(sockets) })
+	t.Setenv("TMPDIR", sockets) // where the agent's side creates the helper's socket
+	spec := testConfig(t).Plugins["slack"]
+	spec.Path = buildFakePlugin(t)
+	plug, proc, err := GoPluginLauncher{}.Launch(t.Context(), spec, hclog.NewNullLogger())
+	require.NoError(t, err)
+	t.Cleanup(proc.Kill)
+	marker := filepath.Join(t.TempDir(), "applied")
+	cfg, err := structpb.NewStruct(map[string]any{"apply_marker": marker})
+	require.NoError(t, err)
+	_, err = plug.Configure(t.Context(), &proto.ConfigureRequest{Config: cfg}, secretHelper{})
+	require.NoError(t, err)
+	doc := []byte(`{"id":"e1","generation":1,"action":{"effector-action":"notify-platform","effect":"notify"},` +
+		`"target":{"identity":"slack-channel:#platform-exec","scheme":"slack-channel","value":"#platform-exec"}}`)
+	_, err = plug.Apply(t.Context(), &proto.EffectRequest{Action: "notify-platform", EffectDocument: doc})
+	require.NoError(t, err, "the agent's own client")
+	require.FileExists(t, marker)
+	require.NoError(t, os.Remove(marker))
+
+	dial := func(addr string) *grpc.ClientConn {
+		conn, err := grpc.NewClient("unix://"+addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = conn.Close() })
+		return conn
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	addr := proc.(goPluginProcess).client.ReattachConfig().Addr.String()
+	_, err = proto.NewEffectorClient(dial(addr)).Apply(ctx, &proto.EffectRequest{Action: "notify-platform", EffectDocument: doc})
+	assert.Error(t, err, "another client calls the plugin's Apply")
+	assert.NoFileExists(t, marker)
+
+	entries, err := os.ReadDir(sockets)
+	require.NoError(t, err)
+	helpers := 0
+	for _, e := range entries {
+		if e.Type()&os.ModeSocket == 0 {
+			continue
+		}
+		helpers++
+		list, err := proto.NewEffectorHelperClient(dial(filepath.Join(sockets, e.Name()))).ListEffects(ctx, &proto.ListEffectsRequest{})
+		assert.Error(t, err, "another client calls the helper's ListEffects: %v", list.GetEffects())
+	}
+	require.NotZero(t, helpers, "the helper's socket wasn't found in %s", sockets)
 }

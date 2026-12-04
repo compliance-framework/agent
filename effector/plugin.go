@@ -127,7 +127,8 @@ var PluginMap = map[string]plugin.Plugin{
 }
 
 // Serve runs impl as an effector plugin. Call it from the plugin's main; it returns when
-// the agent stops the plugin.
+// the agent stops the plugin. The agent starts plugins with go-plugin's AutoMTLS, which
+// Serve supports: only the agent can call the plugin, and only the plugin its helper.
 func Serve(impl Effector) {
 	plugin.Serve(&plugin.ServeConfig{
 		HandshakeConfig: HandshakeConfig,

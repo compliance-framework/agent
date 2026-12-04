@@ -132,6 +132,9 @@ change here must keep working with them.
 - Both effector plugin repos (`effector-slack-notify`, `effector-github-settings`) must keep
   working both ways after a change to `effector/`: a new agent with an old plugin, and an old
   agent with a new plugin.
+- The agent starts effector plugins with go-plugin's `AutoMTLS`, so only the agent can call
+  a plugin, and only that plugin can call its helper. A plugin must serve through
+  `effector.Serve` (or go-plugin's `Serve` without a `TLSProvider` of its own).
 - `EffectRequest.effect_document` is always the effect object itself, never a delivery
   body wrapping it. Plugins must read the target from it as given, without unwrapping an
   `"effect"` member: the agent checks that target, and refuses (403 `target-mismatch`, or

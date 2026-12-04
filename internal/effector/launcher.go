@@ -78,6 +78,12 @@ func (l GoPluginLauncher) Launch(ctx context.Context, spec *PluginSpec, logger h
 		Logger:           logger,
 		AllowedProtocols: []plugin.Protocol{plugin.ProtocolGRPC},
 		GRPCDialOptions:  ef.DialOptions(),
+		// The plugin's socket and the helper's (go-plugin's broker) are files any process
+		// running as the agent's user can connect to: mutual TLS with one-time certificates
+		// keeps every other process from calling the plugin (Apply on a target the agent
+		// refuses, with the plugin's credentials) or the helper (ListEffects returns the
+		// action config, ${env:} secrets resolved). effector.Serve supports it.
+		AutoMTLS: true,
 	})
 	fail := func(err error) (Plugin, Process, error) {
 		client.Kill()
