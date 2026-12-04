@@ -9,6 +9,12 @@
 // See the API's docs/effectors/plugin-runtime.md for the runtime contract (timeouts,
 // ordering, retries, how results flow back).
 //
+// Effect documents: EffectRequest.effect_document is always the effect object itself,
+// never a delivery body wrapping it. Read the target from it as given (target.identity,
+// target.scheme, target.value): don't unwrap an "effect" member. The agent checks that
+// target against the operator's config before calling the plugin, and refuses a document
+// with a top-level "effect" member.
+//
 // Parameter names: a capability's params_schema (Capability.params_schema) must name its
 // properties, at every depth, in lowercase snake_case (layout, on.repeated.text,
 // max_lines). Operators set defaults for them in the agent's config file, whose keys viper

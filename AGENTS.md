@@ -125,6 +125,10 @@ change here must keep working with them.
 - Both effector plugin repos (`effector-slack-notify`, `effector-github-settings`) must keep
   working both ways after a change to `effector/`: a new agent with an old plugin, and an old
   agent with a new plugin.
+- `EffectRequest.effect_document` is always the effect object itself, never a delivery
+  body wrapping it. Plugins must read the target from it as given, without unwrapping an
+  `"effect"` member: the agent checks that target, and refuses (403 `target-mismatch`, or
+  held but never applied when fetched) a document with a top-level `"effect"` member.
 - When adding an agent-owned prop, add it to the list under "Domain rules" below too.
 
 ## Change together

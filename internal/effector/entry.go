@@ -22,6 +22,10 @@ type Entry struct {
 	Doc json.RawMessage
 
 	seq uint64 // store sequence when stored, to keep deliveries that race a full fetch
+	// wrapped is set when Doc has a top-level "effect" member. Plugins written to unwrap a
+	// whole delivery body would read the target from it, not the one the agent checked, so
+	// checkTarget refuses such a document.
+	wrapped bool
 }
 
 // ID is the effect ID.
@@ -81,7 +85,12 @@ func ParseEntry(doc json.RawMessage) (*Entry, error) {
 	if e.Action.EffectorAction == "" {
 		return nil, fmt.Errorf("effect %s has no action.effector-action", e.ID)
 	}
-	return &Entry{Effect: e, Doc: append(json.RawMessage(nil), doc...)}, nil
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(doc, &top); err != nil {
+		return nil, fmt.Errorf("decode effect: %w", err)
+	}
+	_, wrapped := top["effect"]
+	return &Entry{Effect: e, Doc: append(json.RawMessage(nil), doc...), wrapped: wrapped}, nil
 }
 
 // EntryFromEffect builds an entry from a parsed effect, for API clients that can't return

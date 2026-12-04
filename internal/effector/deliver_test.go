@@ -2,6 +2,7 @@ package effector
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -202,4 +203,44 @@ func TestNormalizeResult_UnavailableHidesTransportText(t *testing.T) {
 	res := normalizeResult(t.Context(), nil, err)
 	assert.Equal(t, ef.StatusFailed, res.GetStatus())
 	assert.Equal(t, "the plugin is unavailable", res.GetMessage())
+}
+
+// TestRuntime_WrappedEffectDocumentsAreRefused: an effect document with a top-level
+// "effect" member is refused, delivered (403 target-mismatch) or fetched (reported failed
+// and held). Plugins that unwrap an "effect" member would otherwise act on the inner
+// target, which the agent never checked.
+func TestRuntime_WrappedEffectDocumentsAreRefused(t *testing.T) {
+	wrap := func(doc map[string]any) map[string]any {
+		doc["effect"] = map[string]any{
+			"id": doc["id"], "generation": doc["generation"], "transition": "activated", "state": "active",
+			"action": map[string]any{"effector-action": "notify-platform", "effect": "notify"},
+			"target": map[string]any{"identity": "slack-channel:#platform-exec", "scheme": "slack-channel", "value": "#platform-exec"},
+		}
+		return doc
+	}
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	f.effects = []map[string]any{apiEffect("e-ok", 1, 0, "activated", "active"), wrap(apiEffect("e-fetched", 1, 0, "activated", "active"))}
+	p := &fakePlugin{}
+	rep := &recordingReporter{}
+	r, _ := newAPIRuntime(t, p, f, Options{Reporter: rep})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+
+	delivered := wrap(apiEffect("e-delivered", 1, 0, "activated", "active"))
+	raw, err := json.Marshal(delivered)
+	require.NoError(t, err)
+	e, err := ParseEntry(raw)
+	require.NoError(t, err)
+	assert.Equal(t, DeliveryOutcome{http.StatusForbidden, "target-mismatch"}, r.Accept(e))
+
+	assert.ElementsMatch(t, []string{
+		"e-ok:1:applied:",
+		"e-fetched:1:failed:target refused by the agent: target-mismatch",
+	}, rep.Reports())
+	calls := p.Calls()
+	assert.Equal(t, 1, countPrefix(calls, "Apply:e-ok:1"), "calls = %v", calls)
+	assert.Equal(t, 0, countPrefix(calls, "Apply:e-fetched"), "calls = %v", calls)
+	assert.Equal(t, 0, countPrefix(calls, "Apply:e-delivered"), "calls = %v", calls)
+	_, held := r.Store().Get("e-fetched")
+	assert.True(t, held, "the refused fetched effect stays held, so the held digest matches the API's")
 }
