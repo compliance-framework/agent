@@ -23,10 +23,11 @@ const (
 	// MaxWebhookBytes bounds a delivery body.
 	MaxWebhookBytes = 10 << 20
 	// DefaultBodyBudget bounds the delivery body buffers allocated at once, counted as they
-	// grow with what was received, not by the Content-Length: a buffer doubles only when
-	// full, and a request's replaced buffers stay counted until it ends, so a sender holds at
-	// most about four times what it sent. A request that doesn't fit is answered 503 (the API
-	// retries it). 48 MiB keeps the heap's growth under a flood of unsigned bodies to about
+	// grow with what was received, not by the Content-Length: the first buffer (64 KiB, or
+	// the Content-Length if smaller) is counted before any body byte arrives, a buffer
+	// doubles only when full, and a request's replaced buffers stay counted until it ends, so
+	// a request holds the larger of its first buffer and about four times what it sent. A
+	// request that doesn't fit is answered 503 (the API retries it). 48 MiB keeps the heap's growth under a flood of unsigned bodies to about
 	// 64 MiB: buffers replaced or refused are garbage until the next GC.
 	DefaultBodyBudget = 48 << 20
 	// DefaultMaxConnections bounds the listener's open connections. At the cap, the
@@ -38,7 +39,7 @@ const (
 	DefaultMaxConnections = 256
 	// BodyGrace and MinBodyRate bound how long a delivery body may take: it must arrive
 	// within BodyGrace plus its received size at MinBodyRate, so a sender that stalls is cut
-	// off after about BodyGrace.
+	// off after about BodyGrace (503 body-timeout, which the API retries).
 	BodyGrace   = 5 * time.Second
 	MinBodyRate = 1 << 20 // bytes a second
 	// firstBodyBuffer is the size of a body's first buffer; it doubles as the body arrives.
@@ -163,10 +164,12 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Everything that can be checked without the body is, before reading it: a request
-	// without well-formed, fresh webhook headers is refused unread. One that only looks
-	// signed can't be told apart before its body is read: the body is read only as fast as
-	// it arrives (BodyGrace plus MinBodyRate), the budget is charged for what it sent, and
-	// at the connection cap its connection may be closed to make room until it is verified.
+	// without well-formed, fresh webhook headers is refused without its body being used
+	// (net/http may still drain up to 256 KiB of it to reuse the connection). One that only
+	// looks signed can't be told apart before its body is read: the body is read only as
+	// fast as it arrives (BodyGrace plus MinBodyRate), the budget is charged for the buffers
+	// it fills, and at the connection cap its connection may be closed to make room until it
+	// is verified.
 	id := r.Header.Get(HeaderWebhookID)
 	check, err := rc.Verifier.Precheck(id, r.Header.Get(HeaderWebhookTimestamp), r.Header.Get(HeaderWebhookSignature))
 	if err != nil {

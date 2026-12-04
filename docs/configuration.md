@@ -420,13 +420,19 @@ What the agent does with them:
   logs a 431. Either way the agent doesn't hold that generation, so the held digests differ and the next heartbeat's
   resync fetches it. A proxy in front of the listener must keep a delivery's headers under the cap.
 - Before reading a body the listener checks the webhook headers, the timestamp window, that it has delivery keys and
-  the number of signatures. A request that fails these is answered unread (401, or 503 without keys), and a
-  Content-Length over 10 MiB is answered 413 unread. A request that passes them, including one that only looks signed,
-  has its body read before the signature can be checked, only as fast as it arrives: the body must arrive within 5s
-  plus 1s per MiB received, or the connection is closed. A body's buffer starts at 64 KiB and doubles as the body
-  arrives; at most 48 MiB of buffers are allocated at once (a request's replaced buffers count until it ends), so a
-  sender holds at most about four times what it has sent. A delivery that doesn't fit is answered 503 with
-  `Retry-After: 1`, and the API retries it.
+  the number of signatures. A request that fails these is refused without the agent using its body: 401, or 503
+  without keys. A Content-Length over 10 MiB is answered 413 at once. Before sending a 401 or 503, net/http still
+  reads what is left of a body declared under 256 KiB, or of a chunked one up to 256 KiB, to reuse the connection,
+  for up to the server's 1-minute read timeout: a sender that dribbles its body delays its own answer, and at the
+  connection cap its connection can be closed (below).
+- A request that passes these checks, including one that only looks signed, has its body read before the signature
+  can be checked, only as fast as it arrives. The body must arrive within 5s plus 1s per MiB received; otherwise the
+  delivery is answered 503 (`body-timeout`), which the API retries, and the connection is closed. Each such request
+  is charged a first buffer of 64 KiB (its Content-Length, if smaller) before any of its body arrives, so 256 requests
+  sending only headers hold about 16 MiB. The buffer doubles as the body arrives, and a request's replaced buffers
+  count until it ends, so a request holds the larger of its first buffer and about four times what it has sent. At
+  most 48 MiB of buffers are allocated at once: a delivery that doesn't fit is answered 503 with `Retry-After: 1`,
+  and the API retries it.
 - The listener keeps at most 256 connections open. At the cap it closes the connection that has gone longest without a
   verified delivery in progress: idle between requests, new and still in its TLS handshake or headers (which must
   arrive within 10s), or with a request whose delivery isn't verified (a body still arriving, a refused delivery, a
