@@ -338,9 +338,7 @@ func (r *Runtime) Resync() {
 	if !r.Running() || !r.apiState.resyncing.CompareAndSwap(false, true) {
 		return
 	}
-	r.bg.Add(1)
-	go func() {
-		defer r.bg.Done()
+	started := r.goBackground(func() {
 		defer r.apiState.resyncing.Store(false)
 		r.logger.Info("Resync requested by the API")
 		_, changed, err := r.Fetch(r.ctx)
@@ -351,5 +349,8 @@ func (r *Runtime) Resync() {
 		r.enqueueBehind(changed)
 		r.waitIdle(r.ctx)
 		r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(r.ctx, name, true) })
-	}()
+	})
+	if !started {
+		r.apiState.resyncing.Store(false) // shutting down
+	}
 }

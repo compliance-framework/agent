@@ -19,11 +19,7 @@ func (r *Runtime) startServices(cfg *Config) error {
 		r.receiver = rc
 	}
 	if r.api() != nil {
-		r.bg.Add(1)
-		go func() {
-			defer r.bg.Done()
-			r.watchStaleness(r.ctx, cfg.StaleAfter)
-		}()
+		r.goBackground(func() { r.watchStaleness(r.ctx, cfg.StaleAfter) })
 	}
 	return nil
 }
@@ -147,9 +143,7 @@ func (r *Runtime) update(ctx context.Context, cfg *Config) error {
 // reregister registers the new action set in the background, then reconciles the plugins
 // that changed.
 func (r *Runtime) reregister(touched []string) {
-	r.bg.Add(1)
-	go func() {
-		defer r.bg.Done()
+	r.goBackground(func() {
 		ctx := r.ctx
 		if r.api() != nil && !r.retry(ctx, "re-registration", r.Register) {
 			return
@@ -160,5 +154,5 @@ func (r *Runtime) reregister(touched []string) {
 				r.Reconcile(ctx, name, true)
 			}
 		}
-	}()
+	})
 }

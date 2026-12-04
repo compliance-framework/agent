@@ -301,3 +301,45 @@ func TestSDKAPI_ListAllEffectsRaw(t *testing.T) {
 	var statusErr *sdk.APIStatusError
 	assert.ErrorAs(t, err, &statusErr)
 }
+
+// nopAPI answers every call at once with nothing.
+type nopAPI struct{}
+
+func (nopAPI) Register(context.Context, uuid.UUID, sdktypes.EffectorRegistration) (*sdktypes.EffectorRegistrationResult, error) {
+	return &sdktypes.EffectorRegistrationResult{Revision: 1}, nil
+}
+
+func (nopAPI) ListAllEffects(context.Context, string, string) ([]sdktypes.Effect, error) {
+	return nil, nil
+}
+
+func (nopAPI) ReportStatus(context.Context, string, sdktypes.EffectStatusReport) error { return nil }
+
+// TestRuntime_ResyncDuringShutdown: heartbeats asking for a resync while Shutdown waits for
+// the background work neither race (-race) nor panic ("WaitGroup is reused before previous
+// Wait has returned").
+func TestRuntime_ResyncDuringShutdown(t *testing.T) {
+	resync := &sdktypes.HeartbeatResponse{Effector: &sdktypes.EffectorHeartbeatResponse{Resync: true}}
+	for range 100 {
+		r := New(Options{Launcher: &fakeLauncher{plugin: &fakePlugin{}}, API: func() API { return nopAPI{} },
+			SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: time.Millisecond})
+		require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+		waitUntil(t, "ready", r.Ready)
+		stop, done := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					r.HandleHeartbeat(resync)
+				}
+			}
+		}()
+		r.Shutdown(context.Background())
+		close(stop)
+		<-done
+		assert.False(t, r.Running())
+	}
+}
