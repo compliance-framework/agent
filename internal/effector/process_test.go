@@ -3,6 +3,7 @@ package effector
 import (
 	"context"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -10,6 +11,7 @@ import (
 
 	ef "github.com/compliance-framework/agent/effector"
 	"github.com/compliance-framework/agent/effector/proto"
+	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -26,6 +28,61 @@ func buildFakePlugin(t *testing.T) string {
 		t.Fatalf("build fakeplugin: %v\n%s", err, out)
 	}
 	return bin
+}
+
+// hungPlugin writes a plugin binary that never completes the go-plugin handshake.
+func hungPlugin(t *testing.T) *PluginSpec {
+	t.Helper()
+	bin := filepath.Join(t.TempDir(), "hung")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\nexec sleep 300\n"), 0o755))
+	spec := testConfig(t).Plugins["slack"]
+	spec.Path = bin
+	return spec
+}
+
+// TestGoPluginLauncher_CancelEndsAHungStart: a plugin that never completes the handshake is
+// killed when Launch's ctx is done, instead of after go-plugin's one-minute StartTimeout.
+func TestGoPluginLauncher_CancelEndsAHungStart(t *testing.T) {
+	spec := hungPlugin(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	_, _, err := GoPluginLauncher{}.Launch(ctx, spec, hclog.NewNullLogger())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.Less(t, time.Since(start), 5*time.Second)
+}
+
+// TestSupervisor_StopEndsAHungRestart: stopping a plugin whose restart is stuck before the
+// handshake returns at once (Runtime.Shutdown and configuration changes call Stop while
+// holding the runtime's lock).
+func TestSupervisor_StopEndsAHungRestart(t *testing.T) {
+	s := &Supervisor{
+		Launcher:      GoPluginLauncher{},
+		Helper:        func(string) ef.HelperServer { return nopHelper{} },
+		RestartBase:   10 * time.Millisecond,
+		CheckInterval: 10 * time.Millisecond,
+	}
+	s.Supervise(hungPlugin(t)) // the watcher launches it; the handshake never comes
+	time.Sleep(300 * time.Millisecond)
+	start := time.Now()
+	s.Stop("slack")
+	assert.Less(t, time.Since(start), 5*time.Second)
+}
+
+// TestGoPluginLauncher_ProcessOutlivesItsStartContext: ctx bounds the start only; a started
+// plugin keeps running after it is done, until Kill.
+func TestGoPluginLauncher_ProcessOutlivesItsStartContext(t *testing.T) {
+	spec := testConfig(t).Plugins["slack"]
+	spec.Path = buildFakePlugin(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	_, proc, err := GoPluginLauncher{}.Launch(ctx, spec, hclog.NewNullLogger())
+	require.NoError(t, err)
+	cancel()
+	time.Sleep(200 * time.Millisecond)
+	require.False(t, proc.Exited())
+	require.NoError(t, proc.Ping())
+	proc.Kill()
+	waitUntil(t, "the process to exit", proc.Exited)
 }
 
 // reportingHelper is an EffectorHelper that forwards ReportStatus calls to a channel.

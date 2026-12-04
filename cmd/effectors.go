@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 
 	"github.com/compliance-framework/agent/internal"
 	effectorrt "github.com/compliance-framework/agent/internal/effector"
@@ -48,7 +49,7 @@ func (ar *AgentRunner) applyEffectors(ctx context.Context, config *agentConfig) 
 	if ar.effectors == nil {
 		ar.effectors = effectorrt.New(effectorrt.Options{
 			Logger:     effectorLogger(config),
-			Launcher:   effectorrt.GoPluginLauncher{Command: pluginCommand},
+			Launcher:   effectorrt.GoPluginLauncher{Command: effectorCommand},
 			API:        ar.effectorAPI,
 			InstanceID: ar.instanceID,
 		})
@@ -111,6 +112,14 @@ func (ar *AgentRunner) beginShutdownEffectors() (wait func()) {
 		effectors.Shutdown(ctx)
 	}()
 	return func() { <-done }
+}
+
+// effectorCommand is pluginCommand for effector plugins: cancelling ctx kills the process,
+// which is how the launcher ends a start that hangs.
+func effectorCommand(ctx context.Context, path string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, path)
+	cmd.Env = pluginEnviron(os.Environ())
+	return cmd
 }
 
 func effectorLogger(config *agentConfig) hclog.Logger {

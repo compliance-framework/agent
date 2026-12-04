@@ -73,7 +73,7 @@ func runValidate(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	reports, err := effectorrt.Validate(cmd.Context(), cfg, effectorrt.GoPluginLauncher{Command: pluginCommand}, logger)
+	reports, err := effectorrt.Validate(cmd.Context(), cfg, effectorrt.GoPluginLauncher{Command: effectorCommand}, logger)
 	for _, r := range reports {
 		_, _ = fmt.Fprintf(out, "effector plugin %s ok (version %s): actions %s\n", r.Name, r.Version, strings.Join(r.Actions, ", "))
 	}
