@@ -573,6 +573,12 @@ func TestReconciler_FileOnlyPluginRefusalIsInvalidConfig(t *testing.T) {
 			wantMsg:    "config file: plugin ssh: configure: token: required",
 		},
 		{
+			name:       "plugin refused with a NUL and 5 MB of text",
+			runErr:     fmt.Errorf("plugin ssh: %w", &effectorrt.RefusedError{Err: errors.New("configure: \"{{.x\x00}}\":\n" + strings.Repeat("provider said: ...", 300_000))}),
+			wantReason: agentconfig.ReasonInvalidConfig,
+			wantMsg:    "config file: plugin ssh: configure: \"{{.x}}\": provider said: ...",
+		},
+		{
 			name:       "other failure",
 			runErr:     errors.New("failed to start"),
 			wantReason: agentconfig.ReasonInternal,
@@ -621,7 +627,11 @@ func TestReconciler_FileOnlyPluginRefusalIsInvalidConfig(t *testing.T) {
 				msg = *r.Error
 			}
 			if r.Status != agentconfig.StatusFailed || r.Reason != tc.wantReason || !strings.Contains(msg, tc.wantMsg) {
-				t.Fatalf("report = %s/%s %q, want failed/%s containing %q", r.Status, r.Reason, msg, tc.wantReason, tc.wantMsg)
+				t.Fatalf("report = %s/%s %.200q, want failed/%s containing %q", r.Status, r.Reason, msg, tc.wantReason, tc.wantMsg)
+			}
+			// What the API accepts (checkReportNUL, MaxReportBytes).
+			if body, err := json.Marshal(r); err != nil || strings.ContainsRune(msg, 0) || len(body) > agentconfig.MaxReportBytes || len(msg) > 2*maxRefusedCause {
+				t.Fatalf("report error has a NUL or is too long: %d bytes (body %d, %v)", len(msg), len(body), err)
 			}
 			calls := h.pf.callCount()
 			h.rc.reconcile(t.Context(), triggerPoll)

@@ -14,10 +14,14 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/compliance-framework/agent/internal/agentstate"
+	"github.com/compliance-framework/api/pkg/agentconfig"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
 )
 
 // fakePrefetcher records Prefetch calls and can be told to fail or to hang.
@@ -526,4 +530,23 @@ func TestRunDaemonSignalDuringReloadDrainExits(t *testing.T) {
 		t.Fatal("a SIGTERM during the reload drain was lost")
 	}
 	<-done
+}
+
+// TestRefusedCause: a plugin's refusal text reaches the config report scrubbed, then as
+// valid UTF-8 without control characters (the API refuses a NUL), cut to maxRefusedCause
+// bytes on a character boundary with an ellipsis (the API refuses a report over
+// MaxReportBytes). A short, clean text is kept as is.
+func TestRefusedCause(t *testing.T) {
+	assert.Equal(t, "configure: token: required", refusedCause(errors.New("configure: token: required")).Error())
+	got := refusedCause(errors.New("bad \"{{.x\x00}}\"\x1b[31m\xff\tline\n" + strings.Repeat("é", 1<<20))).Error()
+	assert.True(t, strings.HasPrefix(got, "bad \"{{.x}}\"[31m\uFFFD line é"), got[:40])
+	assert.True(t, strings.HasSuffix(got, "é…"))
+	assert.LessOrEqual(t, len(got), maxRefusedCause)
+	assert.True(t, utf8.ValidString(got))
+	for _, r := range got {
+		assert.False(t, unicode.IsControl(r), "%q", r)
+	}
+	// A secret in what the cause could show is still masked, the text whole.
+	got = refusedCause(errors.New(strings.Repeat("x", 1000) + " postgres://u:pw@db:5432 " + strings.Repeat("y", 5<<20))).Error()
+	assert.Equal(t, agentconfig.MaskedValue, got)
 }

@@ -15,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/compliance-framework/agent/internal/agentstate"
 	effectorrt "github.com/compliance-framework/agent/internal/effector"
@@ -497,11 +499,50 @@ func (rc *reconciler) rememberRejected(target *agentstate.OverlayRecord, baseFin
 	rc.saveCache()
 }
 
+// maxRefusedCause bounds the reported cause of a configuration a plugin refused, in bytes.
+// Only the first maxRefusedScan bytes of the plugin's text are scanned for secrets: the
+// cause never shows more than maxRefusedCause of them, and a secret that starts there ends
+// well before maxRefusedScan, so the scan sees it whole.
+const (
+	maxRefusedCause = 1 << 10
+	maxRefusedScan  = 64 << 10
+)
+
 // refusedCause is the reported cause of a configuration an effector plugin refused: its
-// error text, masked whole when it holds a secret (agentconfig.ScrubSecretText).
+// error text, masked whole when it holds a secret (agentconfig.ScrubSecretText), then made
+// fit for the config report: the plugin's text is unbounded and may hold anything, and the
+// API refuses a report with a NUL (400) or over agentconfig.MaxReportBytes (413), which
+// would be resent on every poll.
 func refusedCause(err error) error {
-	msg, _ := agentconfig.ScrubSecretText(err.Error())
-	return errors.New(msg)
+	msg := err.Error()
+	if len(msg) > maxRefusedScan {
+		msg = msg[:maxRefusedScan]
+	}
+	msg, _ = agentconfig.ScrubSecretText(msg)
+	return errors.New(reportText(msg, maxRefusedCause))
+}
+
+// reportText is s as valid UTF-8 without control characters (line breaks and tabs become
+// spaces), cut to at most max bytes with an ellipsis.
+func reportText(s string, max int) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			return ' '
+		case unicode.IsControl(r):
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(s, "\uFFFD"))
+	if len(s) <= max {
+		return s
+	}
+	const ellipsis = "…"
+	cut := max - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + ellipsis
 }
 
 // startFailedBackoff starts (or doubles, for the same target and base) the retry delay of a
