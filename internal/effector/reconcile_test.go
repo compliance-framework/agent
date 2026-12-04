@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -95,7 +96,19 @@ func TestRuntime_ConfigChanges(t *testing.T) {
 	l := r.opts.Launcher.(*fakeLauncher)
 	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
 	waitUntil(t, "ready", r.Ready)
+	// Registrations are coalesced (one worker sends the latest body), so the test checks
+	// that one happened after each change, and what the API was left with, not a count.
 	registrations := func() int { f.mu.Lock(); defer f.mu.Unlock(); return f.registered }
+	registeredPlugins := func() []string {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		plugins, _ := f.registration["plugins"].([]any)
+		names := []string{}
+		for _, p := range plugins {
+			names = append(names, p.(map[string]any)["name"].(string))
+		}
+		return names
+	}
 
 	// Unchanged: nothing happens.
 	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
@@ -116,11 +129,12 @@ func TestRuntime_ConfigChanges(t *testing.T) {
 	plugins["slack"].Actions["notify-platform"] = act
 	narrowed, err := BuildConfig(block, plugins, "test", nil)
 	require.NoError(t, err)
+	before := registrations()
 	require.NoError(t, r.Apply(t.Context(), narrowed))
 	assert.Equal(t, 1, l.Launches())
 	assert.Equal(t, 2, countPrefix(p.Calls(), "ValidateAction:notify-platform"))
 	assert.Equal(t, http.StatusForbidden, r.Accept(effectDoc("e2", 1, "activated", "active", "slack-channel:#platform-a")).Status)
-	waitUntil(t, "re-registration", func() bool { return registrations() == 2 })
+	waitUntil(t, "re-registration", func() bool { return registrations() > before })
 	_, ok := r.Store().Get("e1")
 	assert.True(t, ok, "effects in memory are kept through a config change")
 
@@ -128,12 +142,13 @@ func TestRuntime_ConfigChanges(t *testing.T) {
 	plugins["slack"].Config = map[string]string{"token": "rotated"}
 	restarted, err := BuildConfig(block, plugins, "test", nil)
 	require.NoError(t, err)
+	before = registrations()
 	require.NoError(t, r.Apply(t.Context(), restarted))
 	assert.Equal(t, 2, l.Launches())
 	assert.Equal(t, 2, countPrefix(p.Calls(), "Configure"))
-	waitUntil(t, "third registration and reconcile", func() bool {
+	waitUntil(t, "re-registration and reconcile", func() bool {
 		c := p.Calls()
-		return registrations() == 3 && c[len(c)-1] == "Reconcile:0" // e1's target is excluded now
+		return registrations() > before && c[len(c)-1] == "Reconcile:0" // e1's target is excluded now
 	})
 
 	// Invalid new actions: rejected, the previous actions stay.
@@ -152,14 +167,18 @@ func TestRuntime_ConfigChanges(t *testing.T) {
 		"the previous actions stay after a rejected change")
 
 	// Plugin removed: stopped, its actions are gone (410).
+	before = registrations()
 	require.NoError(t, r.Apply(t.Context(), &Config{Listen: restarted.Listen, PublicURL: restarted.PublicURL, Version: "test", StaleAfter: restarted.StaleAfter, Plugins: map[string]*PluginSpec{}}))
 	assert.Equal(t, http.StatusGone, r.Accept(effectDoc("e4", 1, "activated", "active", "slack-channel:#platform-b")).Status)
 	assert.True(t, l.lastProc().Exited(), "the removed plugin is stopped")
 
-	// Plugin added back: started without a restart of the runtime.
+	// Plugin added back: started without a restart of the runtime. The removal and the
+	// add-back may be registered together; either way the API ends with the plugin.
 	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
 	assert.True(t, r.sup.Ready("slack"))
-	waitUntil(t, "registration", func() bool { return registrations() >= 5 })
+	waitUntil(t, "the plugin registered again", func() bool {
+		return registrations() > before && slices.Equal(registeredPlugins(), []string{"slack"})
+	})
 }
 
 // TestRuntime_NarrowedTargetsAreNotActedOn: after a config change that excludes a held
