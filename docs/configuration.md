@@ -428,7 +428,9 @@ What the agent does with them:
   or `Clear` of a state effect is retried (30s doubling to 1h). Every result is reported to the API.
 - The heartbeat carries `effector.registration_revision` and `effector.held_digest`, once the startup fetch has
   finished. The response's delivery keys replace the agent's: an empty list keeps the current ones, and a key that
-  isn't Ed25519 or doesn't decode is skipped (logged). `resync: true` refetches every effect and reconciles.
+  isn't Ed25519 or doesn't decode is skipped (logged). `resync: true` refetches every effect and reconciles, at most
+  once a minute: requests within a minute of the last resync's start, or while one runs, are coalesced into one that
+  starts when the minute has passed.
 - Past `stale_after` without a successful API call the agent is stale: it logs it, and
   `ccf_effector_api_last_contact_age_seconds` shows it. A changed `stale_after` applies from the next check (every
   tenth of it, between 1s and 30s), without a restart. `on_stale` accepts only `keep`, so effects stay as they are:

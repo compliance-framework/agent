@@ -711,12 +711,14 @@ type listAPI struct {
 	mu    sync.Mutex
 	gate  chan struct{}
 	docs  []json.RawMessage
+	at    []time.Time // when each list started
 	lists atomic.Int32
 }
 
 func (a *listAPI) ListAllEffectsRaw(ctx context.Context, _, _ string) ([]json.RawMessage, error) {
 	a.lists.Add(1)
 	a.mu.Lock()
+	a.at = append(a.at, time.Now())
 	gate := a.gate
 	a.mu.Unlock()
 	if gate != nil {
@@ -749,7 +751,7 @@ func TestRuntime_RemovingAPluginDoesntHangStartupOrAResync(t *testing.T) {
 		}}
 		r := New(Options{Launcher: &fakeLauncher{plugin: p}, Reporter: &recordingReporter{}, API: func() API { return api },
 			SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: 10 * time.Millisecond,
-			DrainTimeoutOverride: 100 * time.Millisecond})
+			DrainTimeoutOverride: 100 * time.Millisecond, ResyncIntervalOverride: time.Millisecond})
 		t.Cleanup(func() { r.Shutdown(context.Background()) })
 		cfg := y8Config(t, true, nil)
 		cfg.Plugins["slack"].MaxConcurrency = 1
@@ -796,4 +798,31 @@ func TestRuntime_RemovingAPluginDoesntHangStartupOrAResync(t *testing.T) {
 		r.Resync()
 		waitUntil(t, "a later resync's fetch", func() bool { return api.lists.Load() == 3 })
 	})
+}
+
+// TestRuntime_ResyncsAreRateLimited: resync requests in quick succession (each heartbeat of
+// a churning held set can ask for one) start at most one resync per interval: the first at
+// once, the rest coalesced into one that starts when the interval has passed (Z4).
+func TestRuntime_ResyncsAreRateLimited(t *testing.T) {
+	const interval = 500 * time.Millisecond
+	api := &listAPI{}
+	r := New(Options{Launcher: &fakeLauncher{plugin: &fakePlugin{}}, Reporter: &recordingReporter{}, API: func() API { return api },
+		SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: 10 * time.Millisecond,
+		ResyncIntervalOverride: interval})
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+	require.EqualValues(t, 1, api.lists.Load(), "the startup fetch")
+
+	for range 5 {
+		r.Resync()
+		time.Sleep(20 * time.Millisecond) // each resync here is done well within this
+	}
+	waitUntil(t, "the coalesced resync", func() bool { return api.lists.Load() >= 3 })
+	time.Sleep(2 * interval)
+	api.mu.Lock()
+	at := slices.Clone(api.at)
+	api.mu.Unlock()
+	require.Len(t, at, 3, "5 requests: 2 fetches")
+	assert.GreaterOrEqual(t, at[2].Sub(at[1]), interval-10*time.Millisecond, "the second started an interval after the first")
 }

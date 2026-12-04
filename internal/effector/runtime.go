@@ -61,6 +61,8 @@ type Options struct {
 	// MaxMessageBytesOverride replaces the gRPC message cap (effector.MaxMessageBytes) the
 	// runtime checks a Reconcile request and a ListEffects answer against.
 	MaxMessageBytesOverride int
+	// ResyncIntervalOverride replaces the least time between two resyncs' starts.
+	ResyncIntervalOverride time.Duration
 }
 
 // pluginRT is the runtime state of one plugin: its spec, call queue and reconcile gate.

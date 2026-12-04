@@ -1,6 +1,7 @@
 package effector
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -48,13 +50,23 @@ const (
 	fetchTimeout         = time.Hour
 	defaultBootstrapBase = time.Second
 	defaultBootstrapMax  = 5 * time.Minute
+	// resyncInterval is the least time between the starts of two resyncs: each fetches
+	// every effect and reconciles every plugin, and a churning held set can make most
+	// heartbeats ask for one.
+	resyncInterval = time.Minute
 )
 
 // apiState is the runtime's API-facing state.
 type apiState struct {
 	revision  atomic.Int64
-	resyncing atomic.Bool
+	resyncing atomic.Bool // a resync is running
 	stale     atomic.Bool
+
+	resyncMu      sync.Mutex
+	resyncPending bool      // a resync is requested and not started yet
+	resyncLast    time.Time // when the last resync started
+	// resyncRun is held while a resync runs, so a requested one starts after it.
+	resyncRun sync.Mutex
 }
 
 func (r *Runtime) api() API {
@@ -392,24 +404,66 @@ func (r *Runtime) HandleHeartbeat(resp *sdktypes.HeartbeatResponse) {
 }
 
 // Resync fetches every effect again in the background, replaces memory, queues what is new
-// and behind, then reconciles every plugin. Concurrent requests collapse into one.
+// and behind, then reconciles every plugin. Resyncs start at most once per resyncInterval:
+// requests within it, or while one runs, are coalesced into one that starts once the
+// interval has passed and the running one has finished.
 func (r *Runtime) Resync() {
-	if !r.Running() || !r.apiState.resyncing.CompareAndSwap(false, true) {
+	if !r.Running() {
 		return
 	}
-	started := r.goBackground(func() {
-		defer r.apiState.resyncing.Store(false)
-		r.logger.Info("Resync requested by the API")
-		_, changed, err := r.Fetch(r.ctx)
-		if err != nil {
-			r.logger.Error("Resync fetch failed; the next heartbeat asks again", "error", err)
-			return
-		}
-		r.enqueueBehind(changed)
-		r.waitIdle(r.ctx)
-		r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(r.ctx, name, true) })
-	})
-	if !started {
-		r.apiState.resyncing.Store(false) // shutting down
+	s := &r.apiState
+	s.resyncMu.Lock()
+	if s.resyncPending {
+		s.resyncMu.Unlock()
+		return // coalesced into the one waiting
 	}
+	s.resyncPending = true
+	delay := time.Until(s.resyncLast.Add(r.resyncInterval()))
+	s.resyncMu.Unlock()
+	if !r.goBackground(func() { r.resync(r.ctx, delay) }) {
+		s.clearResyncPending() // shutting down
+	}
+}
+
+func (r *Runtime) resyncInterval() time.Duration {
+	return cmp.Or(r.opts.ResyncIntervalOverride, resyncInterval)
+}
+
+func (s *apiState) clearResyncPending() {
+	s.resyncMu.Lock()
+	s.resyncPending = false
+	s.resyncMu.Unlock()
+}
+
+// resync runs a requested resync after delay, once no other one runs.
+func (r *Runtime) resync(ctx context.Context, delay time.Duration) {
+	s := &r.apiState
+	if delay > 0 {
+		t := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+		t.Stop()
+	}
+	s.resyncRun.Lock()
+	defer s.resyncRun.Unlock()
+	s.resyncMu.Lock()
+	s.resyncPending = false
+	s.resyncLast = time.Now()
+	s.resyncMu.Unlock()
+	if ctx.Err() != nil || r.closing.Load() {
+		return
+	}
+	s.resyncing.Store(true)
+	defer s.resyncing.Store(false)
+	r.logger.Info("Resync requested by the API")
+	_, changed, err := r.Fetch(ctx)
+	if err != nil {
+		r.logger.Error("Resync fetch failed; the next heartbeat asks again", "error", err)
+		return
+	}
+	r.enqueueBehind(changed)
+	r.waitIdle(ctx)
+	r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(ctx, name, true) })
 }
