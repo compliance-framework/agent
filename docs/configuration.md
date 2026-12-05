@@ -428,10 +428,10 @@ What the agent does with them:
   agent, so no delivery to it can succeed.
 - The agent checks an effect's `target` against the action's targets and the plugin's scheme, and its `action.effect`
   and `rule.kind` against the action, as above (a fetched effect it refuses is reported failed and held, never
-  applied), and nothing else in the document. The `refs` and `links` of its `applied` block are untrusted: the
-  plugin's own data, round-tripped through the API. A plugin must never let them choose or widen the target, and must
-  check that any target-like value in refs (a channel, a repository) matches the effect's target before acting on
-  it; a plugin that doesn't can be steered to a target the action excludes.
+  applied), and nothing else in the document. The `refs` and `links` of its `applied` block are the plugin's own
+  state, round-tripped through the API, and a plugin may rely on them (the Slack conversation of its messages, for
+  example): only a compromised API or a stolen agent key could change them on the way, and both are outside the
+  threat model.
 - Request limits: the listener's request headers are capped at 16 KiB, and a bigger request is answered 431 before it
   is read. A `webhook-signature` header with more than 4 signatures is answered 401 without checking any; the API
   sends one. The API retries neither: it records the delivery as undelivered, and on a 401 it also marks the agent's
