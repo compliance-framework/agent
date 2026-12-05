@@ -69,7 +69,7 @@ make check-proto           # proto-gen, then fail on any diff; skipped when buf 
 - `cmd/validate.go`: `validate --config`: the startup checks, plus each effector plugin's
   `Describe`, `Configure` and action checks unless `--skip-plugins`.
 - `internal/effector/`: the effector runtime: the webhook listener and signature checks,
-  registration, the effects fetch and resync, per-plugin queues, the plugin supervisor and
+  registration, the startup effects fetch, per-plugin queues, the plugin supervisor and
   launcher, status reports and metrics.
 - `internal/oci.go`: OCI download and extraction, with a cache keyed by reference. It also
   writes `.ccf-source.json` with the registry digest.

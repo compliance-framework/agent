@@ -378,8 +378,14 @@ What the agent does with them:
   the scheduler and never get the `ApiHelper` (no evidence).
 - Startup: start the plugins, register the actions with the API (`PUT /api/agent/instances/{id}/effector`), fetch every
   effect, apply or clear what the API has no status for at the current generation, `Reconcile` every plugin at once
-  (each up to its `reconcile_timeout`, so a slow one doesn't hold up the others), then `/readyz` answers 200. A fetch (at startup or a resync) gives each page of the effects list 2 minutes, and the
-  whole list up to an hour; a page that times out fails the fetch, which is retried from the first page.
+  (each up to its `reconcile_timeout`, so a slow one doesn't hold up the others), then `/readyz` answers 200. The
+  fetch gives each page of the effects list 2 minutes, and the whole list up to an hour; a page that times out fails
+  the fetch, which is retried from the first page.
+- The agent fetches its effects at startup only. From then on it learns of changes only through deliveries, and
+  recovering one that didn't arrive is the API's (its `docs/effectors/wire-interface.md`, "Recovery"): it retries a
+  delivery answered 429 or 5xx, or not answered, for up to 24 hours; it records a delivery it gave up on, or one
+  answered with an error it doesn't retry, as undelivered on the effect, for a person to re-send; and a restarted agent
+  fetches every effect again and applies what is behind.
 - `Reconcile` and the helper's `ListEffects` carry every effect a plugin holds in one gRPC message, capped at 256 MiB
   (`effector.MaxMessageBytes`; about 9,000 effects of 30 KB). Over the cap the agent doesn't send it: it logs an error
   with the size and the cap and counts `ccf_effector_messages_too_large_total{plugin,method}`. That plugin isn't
@@ -404,8 +410,9 @@ What the agent does with them:
   `ccf-effector-protocol` other than 1 (`unsupported-protocol`) or a body that can't be read or parsed
   (`unreadable-body`, `malformed-body`), 413 for a body over 10 MiB, 422 for an unknown event `type`, and 200
   `{"status":"duplicate"}` for a `webhook-id` it accepted in the last 10 minutes), `GET /healthz`, `GET /readyz` and
-  `GET /metrics` (Prometheus, `ccf_effector_*`). The API retries none of 400, 413 and 422: it logs them, and the agent
-  doesn't hold that generation, so the next heartbeat's resync fetches it. During a configuration-change restart a
+  `GET /metrics` (Prometheus, `ccf_effector_*`). The API retries none of 400, 413 and 422: it records the delivery as
+  undelivered, with the agent's answer, and the agent doesn't hold that generation until it is delivered again (a
+  person re-sends it, or a newer generation) or the agent restarts. During a configuration-change restart a
   delivery is answered 202 and queued: its target is checked against the plugin's previous manifest, and again
   against the new one before it is applied.
 - The agent checks an effect's `target` against the action's targets and the plugin's scheme, and its `action.effect`
@@ -416,9 +423,9 @@ What the agent does with them:
   it; a plugin that doesn't can be steered to a target the action excludes.
 - Request limits: the listener's request headers are capped at 16 KiB, and a bigger request is answered 431 before it
   is read. A `webhook-signature` header with more than 4 signatures is answered 401 without checking any; the API
-  sends one. The API retries neither: on a 401 it marks the agent's effector failing until a delivery succeeds, and it
-  logs a 431. Either way the agent doesn't hold that generation, so the held digests differ and the next heartbeat's
-  resync fetches it. A proxy in front of the listener must keep a delivery's headers under the cap.
+  sends one. The API retries neither: it records the delivery as undelivered, and on a 401 it also marks the agent's
+  effector failing until a delivery succeeds. Either way the agent doesn't hold that generation until it is delivered
+  again or the agent restarts. A proxy in front of the listener must keep a delivery's headers under the cap.
 - Before reading a body the listener checks the webhook headers, the timestamp window, that it has delivery keys and
   the number of signatures. A request that fails these is refused without the agent using its body: 401, or 503
   without keys. A Content-Length over 10 MiB is answered 413 at once. Before sending a 401 or 503, net/http still
@@ -443,11 +450,9 @@ What the agent does with them:
   10s), all within 30s, while the collector runs stop; then the plugins and the listener stop.
 - One call at a time per effect, the newest generation wins, up to `max_concurrency` calls per plugin; a failed `Apply`
   or `Clear` of a state effect is retried (30s doubling to 1h). Every result is reported to the API.
-- The heartbeat carries `effector.registration_revision` and `effector.held_digest`, once the startup fetch has
-  finished. The response's delivery keys replace the agent's: an empty list keeps the current ones, and a key that
-  isn't Ed25519 or doesn't decode is skipped (logged). `resync: true` refetches every effect and reconciles, at most
-  once a minute: requests within a minute of the last resync's start, or while one runs, are coalesced into one that
-  starts when the minute has passed.
+- The heartbeat carries `effector.registration_revision`, once the startup fetch has finished. The response's delivery
+  keys replace the agent's: an empty list keeps the current ones, and a key that isn't Ed25519 or doesn't decode is
+  skipped (logged). The heartbeat never makes the agent fetch its effects again.
 - Past `stale_after` without a successful API call the agent is stale: it logs it, and
   `ccf_effector_api_last_contact_age_seconds` shows it. A changed `stale_after` applies from the next check (every
   tenth of it, between 1s and 30s), without a restart. `on_stale` accepts only `keep`, so effects stay as they are:
