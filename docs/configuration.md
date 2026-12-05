@@ -404,9 +404,10 @@ What the agent does with them:
   a top-level `effect` object in any letter case, or one with two keys equal but for letter case in an object the agent
   decodes into a struct (`target` and `Target` in the effect, or in its `rule`, `action`, `target`, `trigger` or
   `applied` block; keys of maps such as evidence labels, params and refs are data, matched exactly), or with an exact
-  duplicate key anywhere, 401 bad signature or timestamp, 503 while starting without keys,
-  before the plugin has started, while it restarts after a crash or a failed ping, while shutting down, or when a body
-  doesn't arrive in time (`body-timeout`, below); 400 for a
+  duplicate key anywhere, 401 bad signature or timestamp, 421 for a body that doesn't name this agent in `agent-id`
+  (`wrong-recipient`, below), 503 while starting without keys or before a registration has named the agent
+  (`no-agent-id`), before the plugin has started, while it restarts after a crash or a failed ping, while shutting
+  down, or when a body doesn't arrive in time (`body-timeout`, below); 400 for a
   `ccf-effector-protocol` other than 1 (`unsupported-protocol`) or a body that can't be read or parsed
   (`unreadable-body`, `malformed-body`), 413 for a body over 10 MiB, 422 for an unknown event `type`, and 200
   `{"status":"duplicate"}` for a `webhook-id` it accepted in the last 10 minutes), `GET /healthz`, `GET /readyz` and
@@ -415,6 +416,16 @@ What the agent does with them:
   person re-sends it, or a newer generation) or the agent restarts. During a configuration-change restart a
   delivery is answered 202 and queued: its target is checked against the plugin's previous manifest, and again
   against the new one before it is applied.
+- Every delivery names its recipient, the agent's ID, in `agent-id`, inside the signed bytes: all agents trust the
+  API's one signing key, so the signature alone doesn't say which agent a delivery is for. The listener answers 421
+  `wrong-recipient` to a verified `effect.apply`, `effect.clear` or `effector.verify` whose `agent-id` is missing or
+  names another agent, before handing it on or remembering its `webhook-id`, so a delivery captured at one agent
+  can't be replayed to another. The agent learns its ID from the `agent_id` claim of the token its registration was
+  accepted with: the agent the API registered the instance under, and the one it names in every delivery to it. The
+  claim is read without checking the token's signature (the token comes from the API, and a compromised API is out of
+  the threat model). Until a registration has named the agent, deliveries are answered 503 (`no-agent-id`), which the
+  API retries. The API records a 421 as undelivered and marks the agent's effector failing: its URL reaches another
+  agent, so no delivery to it can succeed.
 - The agent checks an effect's `target` against the action's targets and the plugin's scheme, and its `action.effect`
   and `rule.kind` against the action, as above (a fetched effect it refuses is reported failed and held, never
   applied), and nothing else in the document. The `refs` and `links` of its `applied` block are untrusted: the

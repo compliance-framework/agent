@@ -45,6 +45,15 @@ func buildFakeEffector(t *testing.T) string {
 	return bin
 }
 
+// effectorAgentID is the agent effectorAPI's token is for, and the recipient its deliveries
+// name.
+const effectorAgentID = "5d0c3b8e-2f4a-4c1e-9a77-0b6f1d2e3c4a"
+
+// effectorAgentToken is the agent JWT effectorAPI issues (unsigned: the agent reads its
+// agent_id claim without checking the signature).
+var effectorAgentToken = "eyJhbGciOiJSUzI1NiJ9." +
+	base64.RawURLEncoding.EncodeToString([]byte(`{"token_kind":"agent","agent_id":"`+effectorAgentID+`"}`)) + ".c2ln"
+
 // effectorAPI is the part of the API the effector runtime calls, in-process: the agent
 // token, registration (answered with the delivery key it signs with), the effects list
 // (effects), status reports and the heartbeat. Any other call fails the test.
@@ -75,7 +84,7 @@ func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
 		}
 		switch {
 		case r.URL.Path == "/api/auth/agent/token":
-			_, _ = w.Write([]byte(`{"access_token":"t","token_type":"bearer","expires_in":3600}`))
+			_, _ = w.Write([]byte(`{"access_token":"` + effectorAgentToken + `","token_type":"bearer","expires_in":3600}`))
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/effector"):
 			_ = json.NewDecoder(r.Body).Decode(&f.registered)
 			_, _ = w.Write([]byte(`{"data":{"revision":7,"delivery-keys":[` + key + `]}}`))
@@ -96,12 +105,12 @@ func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
 	return f
 }
 
-// deliver posts effect to the agent's listener at addr as an effect.apply delivery signed
-// like the API signs it (Standard Webhooks v1a, Ed25519), and returns the status code and
-// the error reason, if any.
+// deliver posts effect to the agent's listener at addr as an effect.apply delivery to
+// effectorAgentID signed like the API signs it (Standard Webhooks v1a, Ed25519), and returns
+// the status code and the error reason, if any.
 func (f *effectorAPI) deliver(t *testing.T, addr string, effect map[string]any) (int, string) {
 	t.Helper()
-	body, err := json.Marshal(map[string]any{"type": "effect.apply", "effect": effect})
+	body, err := json.Marshal(map[string]any{"type": "effect.apply", "agent-id": effectorAgentID, "effect": effect})
 	if err != nil {
 		t.Fatal(err)
 	}

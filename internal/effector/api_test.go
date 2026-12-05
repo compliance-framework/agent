@@ -3,6 +3,7 @@ package effector
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// fakeAgentToken is the agent JWT fakeAPI issues, for the agent testAgentID (unsigned: the
+// agent doesn't check the signature).
+var fakeAgentToken = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9." +
+	base64.RawURLEncoding.EncodeToString([]byte(`{"iss":"compliance-framework","sub":"client","token_kind":"agent","agent_id":"`+testAgentID+`"}`)) +
+	".c2lnbmF0dXJl"
 
 // fakeAPI follows wire-interface.md and the sdk's shapes for the agent effector routes.
 type fakeAPI struct {
@@ -47,7 +54,7 @@ type fakeAPI struct {
 func (f *fakeAPI) handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /api/auth/agent/token", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": "tok", "token_type": "Bearer", "expires_in": 3600})
+		_ = json.NewEncoder(w).Encode(map[string]any{"access_token": fakeAgentToken, "token_type": "Bearer", "expires_in": 3600})
 	})
 	mux.HandleFunc("PUT /api/agent/instances/{id}/effector", func(w http.ResponseWriter, r *http.Request) {
 		f.checkAuth(r)
@@ -128,7 +135,7 @@ func (f *fakeAPI) handler() http.Handler {
 }
 
 func (f *fakeAPI) checkAuth(r *http.Request) {
-	if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get(sdktypes.EffectorProtocolHeader) != "1" {
+	if r.Header.Get("Authorization") != "Bearer "+fakeAgentToken || r.Header.Get(sdktypes.EffectorProtocolHeader) != "1" {
 		f.t.Errorf("%s %s: auth %q protocol %q", r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get(sdktypes.EffectorProtocolHeader))
 	}
 }
@@ -217,7 +224,7 @@ func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
 
 	// A delivery signed with the registered key, through the listener.
 	now := time.Now().Unix()
-	raw, _ := json.Marshal(map[string]any{"type": "effect.apply", "effect": apiEffect("e-new", 1, 0, "activated", "active")})
+	raw, _ := json.Marshal(map[string]any{"type": "effect.apply", "agent-id": testAgentID, "effect": apiEffect("e-new", 1, 0, "activated", "active")})
 	req, _ := http.NewRequest(http.MethodPost, "http://"+r.ListenAddr()+"/v1/webhook", bytes.NewReader(raw))
 	req.Header.Set(HeaderWebhookID, "dlv-1")
 	req.Header.Set(HeaderWebhookTimestamp, strconv.FormatInt(now, 10))
@@ -237,6 +244,42 @@ func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
 	require.NoError(t, err)
 	r.HandleHeartbeat(hb)
 	assert.True(t, r.Verifier().HasKeys())
+}
+
+// TestRuntime_DeliveriesForAnotherAgentDontReachThePlugin: the runtime learns its agent's ID
+// from the token its registration was accepted with, and a signed delivery addressed to
+// another agent (as one captured at another agent and replayed here would be) is answered
+// 421 wrong-recipient: the effect isn't held and the plugin isn't called.
+func TestRuntime_DeliveriesForAnotherAgentDontReachThePlugin(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t)}
+	p := &fakePlugin{}
+	r, _ := newAPIRuntime(t, p, f, Options{})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+	assert.Equal(t, testAgentID, r.AgentID(), "the registration token's agent_id")
+
+	deliver := func(id, agentID string) (int, string) {
+		raw, _ := json.Marshal(map[string]any{"type": "effect.apply", "agent-id": agentID, "effect": apiEffect(id, 1, 0, "activated", "active")})
+		now := time.Now().Unix()
+		req, _ := http.NewRequest(http.MethodPost, "http://"+r.ListenAddr()+"/v1/webhook", bytes.NewReader(raw))
+		req.Header.Set(HeaderWebhookID, "dlv-"+id)
+		req.Header.Set(HeaderWebhookTimestamp, strconv.FormatInt(now, 10))
+		req.Header.Set(HeaderWebhookSignature, f.signer.sign("dlv-"+id, now, raw))
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(body)
+	}
+	code, body := deliver("e-other", "0b6f1d2e-3c4a-4c1e-9a77-5d0c3b8e2f4a")
+	assert.Equal(t, http.StatusMisdirectedRequest, code, body)
+	assert.Contains(t, body, "wrong-recipient")
+	code, body = deliver("e-own", testAgentID)
+	assert.Equal(t, http.StatusAccepted, code, body)
+	waitUntil(t, "the own delivery applied", func() bool { return countPrefix(f.Statuses(), "e-own:1:applied") == 1 })
+	assert.Zero(t, countPrefix(p.Calls(), "Apply:e-other"), "calls = %v", p.Calls())
+	_, held := r.Store().Get("e-other")
+	assert.False(t, held, "a delivery for another agent isn't held")
 }
 
 // TestRuntime_EffectsAreFetchedAtStartupOnly: the agent fetches its effects at startup and

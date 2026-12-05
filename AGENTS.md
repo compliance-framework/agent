@@ -174,6 +174,10 @@ change here must keep working with them.
   gated on it.
 - **Storage failure doesn't drop evidence.** If artifact storage fails, the evidence is still
   sent, without digests.
+- **Delivery recipient.** Every agent trusts the API's one signing key, so the listener refuses (421
+  `wrong-recipient`) a verified delivery whose `agent-id` isn't this agent's ID, `effector.verify` included, before
+  anything else uses it. The ID comes from the `agent_id` claim of the token the registration was accepted with
+  (`internal/effector/recipient.go`); keep the check ahead of the `webhook-id` dedup and the hand-off to the runtime.
 - **OCI policy bundles.** The agent evaluates the extracted `policies/` subdirectory, and that
   directory is what is uploaded as the bundle. Never write files into it (e.g. caches or
   records): they would change the bundle's digest.

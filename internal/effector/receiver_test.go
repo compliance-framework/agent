@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -50,8 +51,21 @@ func (s *testSigner) sign(id string, ts int64, body []byte) string {
 	return "v1a," + base64.StdEncoding.EncodeToString(ed25519.Sign(s.priv, []byte(msg)))
 }
 
+// testAgentID is the agent ID fakeDeliveries answers to, and the recipient request names in
+// a map body without agent-id.
+const testAgentID = "5d0c3b8e-2f4a-4c1e-9a77-0b6f1d2e3c4a"
+
+// request is a delivery of body signed as the API signs it. A map body without "agent-id" is
+// addressed to testAgentID.
 func (s *testSigner) request(t *testing.T, url, id string, ts int64, body any) *http.Request {
 	t.Helper()
+	if m, ok := body.(map[string]any); ok {
+		if _, set := m["agent-id"]; !set {
+			m = maps.Clone(m)
+			m["agent-id"] = testAgentID
+			body = m
+		}
+	}
 	raw, err := json.Marshal(body)
 	require.NoError(t, err)
 	req, err := http.NewRequest(http.MethodPost, url+"/v1/webhook", bytes.NewReader(raw))
@@ -91,8 +105,9 @@ type fakeDeliveries struct {
 	outcomes map[string]DeliveryOutcome
 	accepted []string // "id:generation"
 	ready    atomic.Bool
-	block    chan struct{} // when set, Accept waits until it is closed
-	entered  atomic.Int32  // Accept calls started
+	block    chan struct{}          // when set, Accept waits until it is closed
+	entered  atomic.Int32           // Accept calls started
+	agentID  atomic.Pointer[string] // nil: testAgentID
 }
 
 func (d *fakeDeliveries) Accept(e *Entry) DeliveryOutcome {
@@ -110,6 +125,13 @@ func (d *fakeDeliveries) Accept(e *Entry) DeliveryOutcome {
 }
 
 func (d *fakeDeliveries) Ready() bool { return d.ready.Load() }
+
+func (d *fakeDeliveries) AgentID() string {
+	if id := d.agentID.Load(); id != nil {
+		return *id
+	}
+	return testAgentID
+}
 
 func (d *fakeDeliveries) Accepted() []string {
 	d.mu.Lock()
@@ -224,6 +246,89 @@ func TestVerifier_SignatureCheckingIsBounded(t *testing.T) {
 	assert.NoError(t, v.Verify("dlv_1", tsText, body, header(append(many[:MaxSignatureParts-1], s.sign("dlv_1", ts, body))...)))
 }
 
+// TestReceiver_DeliveriesForAnotherAgentAreRefused: every agent trusts the same signing key,
+// so a delivery's agent-id, inside the signed bytes, names its recipient. A verified
+// effect.apply, effect.clear or effector.verify that names another agent, names none, or
+// names something that isn't an agent ID is answered 421 wrong-recipient (the API records it
+// as undelivered): the runtime isn't handed the effect, the challenge isn't answered, and
+// its webhook-id isn't remembered. Before a registration has told the agent its ID, a
+// delivery is answered 503, which the API retries.
+func TestReceiver_DeliveriesForAnotherAgentAreRefused(t *testing.T) {
+	d := &fakeDeliveries{}
+	v := &Verifier{}
+	srv := httptest.NewServer((&Receiver{Deliveries: d, Verifier: v}).Handler())
+	defer srv.Close()
+	s := newTestSigner(t)
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+	now := time.Now().Unix()
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a").Doc, &doc))
+	do := func(req *http.Request) (int, string) {
+		t.Helper()
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	const other = "0b6f1d2e-3c4a-4c1e-9a77-5d0c3b8e2f4a"
+	n := 0
+	for _, typ := range []string{sdktypes.EffectEventApply, sdktypes.EffectEventClear, sdktypes.EffectorEventVerify} {
+		for name, body := range map[string]any{
+			"another agent": map[string]any{"type": typ, "agent-id": other, "effect": doc, "challenge": "q8Xc"},
+			"no agent-id":   json.RawMessage(mustJSON(t, map[string]any{"type": typ, "effect": doc, "challenge": "q8Xc"})),
+			"empty":         map[string]any{"type": typ, "agent-id": "", "effect": doc, "challenge": "q8Xc"},
+			"not an ID":     map[string]any{"type": typ, "agent-id": "agent-a", "effect": doc, "challenge": "q8Xc"},
+		} {
+			n++
+			id := fmt.Sprintf("d%d", n)
+			code, answer := do(s.request(t, srv.URL, id, now, body))
+			assert.Equal(t, http.StatusMisdirectedRequest, code, "%s %s: %s", typ, name, answer)
+			assert.Contains(t, answer, `"error":"wrong-recipient"`, "%s %s", typ, name)
+			assert.NotContains(t, answer, "q8Xc", "%s %s: the challenge isn't answered", typ, name)
+			assert.False(t, v.Seen(id), "%s %s: the webhook-id isn't remembered", typ, name)
+		}
+	}
+	assert.Empty(t, d.Accepted(), "no delivery for another agent is handed to the runtime")
+
+	// Its own ID, in any case: accepted.
+	code, answer := do(s.request(t, srv.URL, "own", now, map[string]any{"type": "effect.apply", "agent-id": strings.ToUpper(testAgentID), "effect": doc}))
+	assert.Equal(t, http.StatusAccepted, code, answer)
+	assert.Equal(t, []string{"e1:1"}, d.Accepted())
+
+	// No ID yet: 503, retried by the API.
+	none := ""
+	d.agentID.Store(&none)
+	code, answer = do(s.request(t, srv.URL, "early", now, map[string]any{"type": "effect.apply", "effect": doc}))
+	assert.Equal(t, http.StatusServiceUnavailable, code, answer)
+	assert.Contains(t, answer, `"error":"no-agent-id"`)
+}
+
+func TestAgentIDFromAuthorization(t *testing.T) {
+	token := func(claims string) string {
+		return "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".c2ln"
+	}
+	for _, tc := range []struct {
+		name, header, want string
+	}{
+		{"agent token", "Bearer " + token(`{"agent_id":"5D0C3B8E-2F4A-4C1E-9A77-0B6F1D2E3C4A","sub":"client"}`), testAgentID},
+		{"lowercase scheme", "bearer " + token(`{"agent_id":"`+testAgentID+`"}`), testAgentID},
+		{"padded payload", "Bearer eyJhbGciOiJSUzI1NiJ9." + base64.URLEncoding.EncodeToString([]byte(`{"agent_id":"`+testAgentID+`"}`)) + ".c2ln", testAgentID},
+		{"no agent_id", "Bearer " + token(`{"sub":"client"}`), ""},
+		{"nil agent_id", "Bearer " + token(`{"agent_id":"00000000-0000-0000-0000-000000000000"}`), ""},
+		{"not a UUID", "Bearer " + token(`{"agent_id":"agent-a"}`), ""},
+		{"not JSON", "Bearer " + token(`agent`), ""},
+		{"not a JWT", "Bearer tok", ""},
+		{"basic", "Basic " + base64.StdEncoding.EncodeToString([]byte("client:secret")), ""},
+		{"none", "", ""},
+	} {
+		got, ok := agentIDFromAuthorization(tc.header)
+		assert.Equal(t, tc.want, got, tc.name)
+		assert.Equal(t, tc.want != "", ok, tc.name)
+	}
+}
+
 // TestReceiver_LargeHeadersRefused: the listener refuses request headers over
 // MaxHeaderBytes (Go's default would be 1 MiB), so a header can't carry thousands of
 // signatures.
@@ -277,7 +382,7 @@ func TestReceiver_Responses(t *testing.T) {
 
 	// effector.verify is answered with the challenge, also when repeated.
 	for range 2 {
-		code, body := do(s.request(t, srv.URL, "v1", now, map[string]any{"type": "effector.verify", "agent-id": "a1", "challenge": "q8Xc"}))
+		code, body := do(s.request(t, srv.URL, "v1", now, map[string]any{"type": "effector.verify", "challenge": "q8Xc"}))
 		assert.Equal(t, http.StatusOK, code)
 		assert.Contains(t, body, `"challenge":"q8Xc"`)
 	}

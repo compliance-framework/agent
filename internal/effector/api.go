@@ -55,6 +55,7 @@ const (
 type apiState struct {
 	revision atomic.Int64
 	stale    atomic.Bool
+	agentID  atomic.Pointer[string] // the agent's ID (Runtime.AgentID)
 }
 
 func (r *Runtime) api() API {
@@ -226,16 +227,28 @@ func (r *Runtime) Register(ctx context.Context) error {
 	}
 	cctx, cancel := context.WithTimeout(ctx, apiCallTimeout)
 	defer cancel()
-	res, err := client.Register(cctx, r.opts.InstanceID, r.Registration())
+	var agent agentIDCapture
+	res, err := client.Register(withAgentIDCapture(cctx, &agent), r.opts.InstanceID, r.Registration())
 	if err != nil {
 		return err
 	}
 	r.Contacted()
 	r.apiState.revision.Store(res.Revision)
+	// The agent's ID before the keys, so a delivery the keys verify can be checked for its
+	// recipient (recipient.go).
+	switch id := agent.get(); {
+	case id != "":
+		if prev := r.AgentID(); prev != "" && prev != id {
+			r.logger.Warn("The agent's credentials now name another agent", "agent_id", id, "previous", prev)
+		}
+		r.setAgentID(id)
+	case r.AgentID() == "":
+		r.logger.Error("The registration's token names no agent_id: deliveries are answered 503 until a registration's does")
+	}
 	if err := r.verifier.SetKeys(res.DeliveryKeys); err != nil {
 		r.logger.Warn("Some delivery keys were not usable", "error", err)
 	}
-	r.logger.Info("Registered effector actions", "revision", res.Revision, "delivery_keys", len(res.DeliveryKeys))
+	r.logger.Info("Registered effector actions", "revision", res.Revision, "delivery_keys", len(res.DeliveryKeys), "agent_id", r.AgentID())
 	return nil
 }
 
