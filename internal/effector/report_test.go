@@ -183,9 +183,10 @@ func TestStore_RemembersDroppedGenerations(t *testing.T) {
 
 // TestRuntime_AFetchAfterADropHoldsWhatTheAPIStillHolds: a 404 on a status report drops
 // the effect, though here the API still holds it (a 404 from a proxy, or from an API
-// instance mid-rollout). A fetch that starts after the drop holds and applies it again,
-// and forgets the drop, so a redelivery isn't refused. Only a fetch that started before
-// the drop skips it (TestStore_RemembersDroppedGenerations) (Z1).
+// instance mid-rollout). The next startup's fetch (the runtime stopped and started again in
+// the same process, which keeps the store) holds and applies it again, and forgets the
+// drop, so a redelivery isn't refused. Only a fetch that started before the drop skips it
+// (TestStore_RemembersDroppedGenerations) (Z1).
 func TestRuntime_AFetchAfterADropHoldsWhatTheAPIStillHolds(t *testing.T) {
 	f := &fakeAPI{t: t, signer: newTestSigner(t), answers: map[string][]int{"e1": {http.StatusNotFound}}}
 	p := &fakePlugin{}
@@ -201,7 +202,9 @@ func TestRuntime_AFetchAfterADropHoldsWhatTheAPIStillHolds(t *testing.T) {
 		_, held := r.Store().Get("e1")
 		return !held && countPrefix(f.Statuses(), "e1:1:applied") == 1
 	})
-	r.Resync()
+	r.Shutdown(t.Context())
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready again", r.Ready)
 	waitUntil(t, "held and applied again", func() bool {
 		e, held := r.Store().Get("e1")
 		return held && !e.Behind()
@@ -356,15 +359,15 @@ func mustJSON(t *testing.T, v any) string {
 	return string(raw)
 }
 
-// resyncGateAPI answers the first raw list (startup) at once; a later one closes read (the
-// API has read the effects) and waits for release.
-type resyncGateAPI struct {
+// secondListGateAPI answers the first raw list (the first startup's) at once; a later one
+// closes read (the API has read the effects) and waits for release.
+type secondListGateAPI struct {
 	rawAPI
 	lists atomic.Int32
 	read  chan struct{}
 }
 
-func (f *resyncGateAPI) ListAllEffectsRaw(ctx context.Context, plugin, state string) ([]json.RawMessage, error) {
+func (f *secondListGateAPI) ListAllEffectsRaw(ctx context.Context, plugin, state string) ([]json.RawMessage, error) {
 	if f.lists.Add(1) == 1 {
 		return f.docs, nil
 	}
@@ -372,15 +375,17 @@ func (f *resyncGateAPI) ListAllEffectsRaw(ctx context.Context, plugin, state str
 	return f.rawAPI.ListAllEffectsRaw(ctx, plugin, state)
 }
 
-// TestRuntime_ResyncKeepsAReportAcceptedDuringItsFetch: a resync whose fetch read an effect
+// TestRuntime_StartupKeepsAReportAcceptedDuringItsFetch: a startup fetch that read an effect
 // before a report for it was accepted doesn't undo the report: the held entry and the
-// resync's Reconcile keep the reported refs.
-func TestRuntime_ResyncKeepsAReportAcceptedDuringItsFetch(t *testing.T) {
+// startup's Reconcile keep the reported refs. The runtime is stopped and started again in
+// the same process (which keeps the store), and the restarted plugin reports through the
+// helper while its queue is held for the second startup's fetch.
+func TestRuntime_StartupKeepsAReportAcceptedDuringItsFetch(t *testing.T) {
 	doc := `{"id":"e1","generation":1,"transition":"activated","state":"active",` +
 		`"rule":{"id":"r","name":"R","kind":"state"},"action":{"effector-action":"notify-platform","effect":"notify"},` +
 		`"target":{"identity":"slack-channel:#platform-a"},"trigger":{"subjects":[]},` +
 		`"applied":{"generation":1,"status":"in-progress","refs":{"ts":"1.1"}}}`
-	api := &resyncGateAPI{rawAPI: rawAPI{release: make(chan struct{}), docs: []json.RawMessage{json.RawMessage(doc)}}, read: make(chan struct{})}
+	api := &secondListGateAPI{rawAPI: rawAPI{release: make(chan struct{}), docs: []json.RawMessage{json.RawMessage(doc)}}, read: make(chan struct{})}
 	var mu sync.Mutex
 	var reconciled []map[string]any // the applied block of each reconciled e1
 	p := &fakePlugin{reconcile: func(req *proto.ReconcileRequest) *proto.ReconcileResponse {
@@ -398,12 +403,13 @@ func TestRuntime_ResyncKeepsAReportAcceptedDuringItsFetch(t *testing.T) {
 	t.Cleanup(func() { r.Shutdown(context.Background()) })
 	t.Cleanup(release)
 	waitUntil(t, "ready", r.Ready)
+	r.Shutdown(t.Context())
 	mu.Lock()
 	before := len(reconciled)
 	mu.Unlock()
 
-	r.Resync()
-	<-api.read // the fetch has read e1 with ts 1.1
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	<-api.read // the second startup's fetch has read e1 with ts 1.1
 	p.mu.Lock()
 	h := p.helper
 	p.mu.Unlock()
@@ -416,10 +422,11 @@ func TestRuntime_ResyncKeepsAReportAcceptedDuringItsFetch(t *testing.T) {
 	})
 
 	release()
-	waitUntil(t, "the resync's reconcile", func() bool { mu.Lock(); defer mu.Unlock(); return len(reconciled) > before })
+	waitUntil(t, "the startup's reconcile", func() bool { mu.Lock(); defer mu.Unlock(); return len(reconciled) > before })
 	want := map[string]any{"ts": "2.2"}
 	held, _ := r.Store().Get("e1")
 	assert.Equal(t, want, appliedOf(t, held)["refs"], "held")
+	assert.Equal(t, "applied", appliedOf(t, held)["status"], "the accepted report's status is held, not the fetched one")
 	mu.Lock()
 	defer mu.Unlock()
 	assert.Equal(t, want, reconciled[len(reconciled)-1]["refs"], "reconciled")

@@ -61,8 +61,6 @@ type Options struct {
 	// MaxMessageBytesOverride replaces the gRPC message cap (effector.MaxMessageBytes) the
 	// runtime checks a Reconcile request and a ListEffects answer against.
 	MaxMessageBytesOverride int
-	// ResyncIntervalOverride replaces the least time between two resyncs' starts.
-	ResyncIntervalOverride time.Duration
 	// FetchTimeoutOverride replaces the deadline over a whole fetch of the effects list
 	// (fetchTimeout; each page has its own, sdkAPI's).
 	FetchTimeoutOverride time.Duration
@@ -374,7 +372,7 @@ func (r *Runtime) stopAllLocked(ctx context.Context) {
 
 // StopAccepting is the first step of a shutdown, for a caller that drains other work before
 // or alongside Shutdown: from now on deliveries get 503, /readyz fails and no new
-// background work starts (resyncs, replays, reconciles). Calls already queued or in flight
+// background work starts (replays, reconciles). Calls already queued or in flight
 // are left to Shutdown. It doesn't wait for a configuration change in progress.
 func (r *Runtime) StopAccepting() {
 	r.setClosing(true)
@@ -524,10 +522,10 @@ func (r *Runtime) Accept(e *Entry) DeliveryOutcome {
 	return DeliveryOutcome{Status: http.StatusAccepted}
 }
 
-// holdRefused stores a refused delivery without queuing it, as a fetch holds a refused
-// effect: the API keeps holding it, so the held digest still matches the API's instead of
-// forcing a full resync for every refused generation. Nothing calls the plugin for it:
-// execFor and entriesFor refuse it too.
+// holdRefused stores a refused delivery without queuing it, as the startup fetch holds a
+// refused effect: the API keeps holding it, and a configuration change that makes it
+// actionable (its target allowed, its action back) applies it (enqueueOwed). Until then
+// nothing calls the plugin for it: execFor and entriesFor refuse it too.
 func (r *Runtime) holdRefused(e *Entry) {
 	r.store.Offer(e)
 }

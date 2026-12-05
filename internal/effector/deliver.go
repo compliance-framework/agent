@@ -178,8 +178,8 @@ func isFinal(e *Entry, statusValue string) bool {
 }
 
 // entriesFor returns the held effects for plugin's actions in reg whose target the config
-// allows (checkTarget). Refused ones stay held (the held digest matches the API's) but are
-// never passed to the plugin. Callers look the entries' actions up in the same reg: a
+// allows (checkTarget). Refused ones stay held (a configuration change may allow them) but
+// are never passed to the plugin. Callers look the entries' actions up in the same reg: a
 // configuration change can swap the runtime's registry at any time, and an action added
 // between two loads would have no spec in the first.
 func (r *Runtime) entriesFor(reg *Registry, plugin string) []*Entry {

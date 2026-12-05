@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -50,23 +49,12 @@ const (
 	fetchTimeout         = time.Hour
 	defaultBootstrapBase = time.Second
 	defaultBootstrapMax  = 5 * time.Minute
-	// resyncInterval is the least time between the starts of two resyncs: each fetches
-	// every effect and reconciles every plugin, and a churning held set can make most
-	// heartbeats ask for one.
-	resyncInterval = time.Minute
 )
 
 // apiState is the runtime's API-facing state.
 type apiState struct {
-	revision  atomic.Int64
-	resyncing atomic.Bool // a resync is running
-	stale     atomic.Bool
-
-	resyncMu      sync.Mutex
-	resyncPending bool      // a resync is requested and not started yet
-	resyncLast    time.Time // when the last resync started
-	// resyncRun is held while a resync runs, so a requested one starts after it.
-	resyncRun sync.Mutex
+	revision atomic.Int64
+	stale    atomic.Bool
 }
 
 func (r *Runtime) api() API {
@@ -277,23 +265,24 @@ func (r *Runtime) retry(ctx context.Context, what string, fn func(context.Contex
 }
 
 // Fetch replaces the in-memory effects with every effect the API holds for the agent and
-// returns the fetched entries that are new or changed generation.
-func (r *Runtime) Fetch(ctx context.Context) ([]*Entry, []*Entry, error) {
+// returns the fetched entries. The runtime fetches at startup only: from then on the API
+// delivers every change, retries a failed delivery and records one it gives up on.
+func (r *Runtime) Fetch(ctx context.Context) ([]*Entry, error) {
 	client := r.api()
 	if client == nil {
-		return nil, nil, errors.New("no API client")
+		return nil, errors.New("no API client")
 	}
 	mark := r.store.Mark()
 	cctx, cancel := context.WithTimeout(ctx, cmp.Or(r.opts.FetchTimeoutOverride, fetchTimeout))
 	defer cancel()
 	entries, err := listEntries(cctx, client)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	r.Contacted()
-	changed := r.store.Replace(entries, mark)
-	r.logger.Info("Fetched effects", "count", len(entries), "changed", len(changed))
-	return entries, changed, nil
+	r.store.Replace(entries, mark)
+	r.logger.Info("Fetched effects", "count", len(entries))
+	return entries, nil
 }
 
 // listEntries fetches every effect as entries, from the raw documents when the client can
@@ -379,7 +368,7 @@ func (r *Runtime) startupSync(ctx context.Context) bool {
 	var fetched []*Entry
 	if !r.retry(ctx, "effects fetch", func(ctx context.Context) error {
 		var err error
-		fetched, _, err = r.Fetch(ctx)
+		fetched, err = r.Fetch(ctx)
 		return err
 	}) {
 		return false
@@ -390,17 +379,18 @@ func (r *Runtime) startupSync(ctx context.Context) bool {
 }
 
 // HeartbeatBlock is the heartbeat's effector block, or nil when the runtime isn't running or
-// hasn't finished its startup fetch yet (an empty held set would otherwise ask the API for a
-// resync it doesn't need).
+// hasn't finished its startup fetch yet: the API takes a heartbeat with the block as the
+// instance's effector being up.
 func (r *Runtime) HeartbeatBlock() *sdktypes.EffectorHeartbeat {
 	if !r.Running() || !r.fetched.Load() {
 		return nil
 	}
-	return &sdktypes.EffectorHeartbeat{RegistrationRevision: r.Revision(), HeldDigest: r.store.HeldDigest()}
+	return &sdktypes.EffectorHeartbeat{RegistrationRevision: r.Revision()}
 }
 
-// HandleHeartbeat processes a heartbeat response: delivery keys replace the verifier's,
-// and resync: true triggers a full fetch and Reconcile.
+// HandleHeartbeat processes a heartbeat response: its delivery keys replace the
+// verifier's. The API never asks for a fetch: the runtime fetches its effects at startup
+// only.
 func (r *Runtime) HandleHeartbeat(resp *sdktypes.HeartbeatResponse) {
 	r.Contacted()
 	if resp == nil || resp.Effector == nil {
@@ -409,72 +399,4 @@ func (r *Runtime) HandleHeartbeat(resp *sdktypes.HeartbeatResponse) {
 	if err := r.verifier.SetKeys(resp.Effector.DeliveryKeys); err != nil {
 		r.logger.Warn("Some delivery keys were not usable", "error", err)
 	}
-	if resp.Effector.Resync {
-		r.Resync()
-	}
-}
-
-// Resync fetches every effect again in the background, replaces memory, queues what is new
-// and behind, then reconciles every plugin. Resyncs start at most once per resyncInterval:
-// requests within it, or while one runs, are coalesced into one that starts once the
-// interval has passed and the running one has finished.
-func (r *Runtime) Resync() {
-	if !r.Running() {
-		return
-	}
-	s := &r.apiState
-	s.resyncMu.Lock()
-	if s.resyncPending {
-		s.resyncMu.Unlock()
-		return // coalesced into the one waiting
-	}
-	s.resyncPending = true
-	delay := time.Until(s.resyncLast.Add(r.resyncInterval()))
-	s.resyncMu.Unlock()
-	if !r.goBackground(func() { r.resync(r.ctx, delay) }) {
-		s.clearResyncPending() // shutting down
-	}
-}
-
-func (r *Runtime) resyncInterval() time.Duration {
-	return cmp.Or(r.opts.ResyncIntervalOverride, resyncInterval)
-}
-
-func (s *apiState) clearResyncPending() {
-	s.resyncMu.Lock()
-	s.resyncPending = false
-	s.resyncMu.Unlock()
-}
-
-// resync runs a requested resync after delay, once no other one runs.
-func (r *Runtime) resync(ctx context.Context, delay time.Duration) {
-	s := &r.apiState
-	if delay > 0 {
-		t := time.NewTimer(delay)
-		select {
-		case <-ctx.Done():
-		case <-t.C:
-		}
-		t.Stop()
-	}
-	s.resyncRun.Lock()
-	defer s.resyncRun.Unlock()
-	s.resyncMu.Lock()
-	s.resyncPending = false
-	s.resyncLast = time.Now()
-	s.resyncMu.Unlock()
-	if ctx.Err() != nil || r.closing.Load() {
-		return
-	}
-	s.resyncing.Store(true)
-	defer s.resyncing.Store(false)
-	r.logger.Info("Resync requested by the API")
-	_, changed, err := r.Fetch(ctx)
-	if err != nil {
-		r.logger.Error("Resync fetch failed; the next heartbeat asks again", "error", err)
-		return
-	}
-	r.enqueueBehind(changed)
-	r.waitIdle(ctx)
-	r.forEachPlugin(func(name string, _ *pluginRT) { r.Reconcile(ctx, name, true) })
 }

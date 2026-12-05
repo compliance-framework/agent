@@ -3,6 +3,7 @@ package effector
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strconv"
@@ -161,7 +162,7 @@ func TestRuntime_FetchedEffectsAreTargetChecked(t *testing.T) {
 	assert.Equal(t, 1, countPrefix(calls, "Apply:e-ok:1"), "calls = %v", calls)
 	assert.Equal(t, 0, countPrefix(calls, "Apply:e-excluded"), "calls = %v", calls)
 	assert.Equal(t, 0, countPrefix(calls, "Apply:e-mismatch"), "calls = %v", calls)
-	assert.Equal(t, 3, r.Store().Len(), "refused effects stay held, so the held digest matches the API's")
+	assert.Equal(t, 3, r.Store().Len(), "refused effects stay held, as the API holds them")
 }
 
 // TestRuntime_EffectAndRuleKindAreCheckedAgainstTheAction: an effect whose action.effect
@@ -226,7 +227,7 @@ func TestRuntime_EffectAndRuleKindAreCheckedAgainstTheAction(t *testing.T) {
 				assert.Zero(t, countPrefix(calls, "Apply:"+id), "calls = %v", calls)
 			}
 			_, held := r.Store().Get("f-effect") // f-kind, an event effect, is final once reported failed
-			assert.True(t, held, "the refused fetched effect stays held, so the held digest matches the API's")
+			assert.True(t, held, "the refused fetched effect stays held, as the API holds it")
 			for _, e := range r.entriesFor(r.registry.Load(), "slack") {
 				assert.Contains(t, []string{"f-ok", "d-ok"}, e.ID(), "entriesFor gives the plugin a refused effect")
 			}
@@ -318,7 +319,7 @@ func TestRuntime_WrappedEffectDocumentsAreRefused(t *testing.T) {
 			assert.Equal(t, 0, countPrefix(calls, "Apply:e-fetched"), "calls = %v", calls)
 			assert.Equal(t, 0, countPrefix(calls, "Apply:e-delivered"), "calls = %v", calls)
 			_, held := r.Store().Get("e-fetched")
-			assert.True(t, held, "the refused fetched effect stays held, so the held digest matches the API's")
+			assert.True(t, held, "the refused fetched effect stays held, as the API holds it")
 		})
 	}
 }
@@ -536,11 +537,11 @@ func TestParseEntry_OnlyAnEffectObjectIsWrapped(t *testing.T) {
 	assert.Equal(t, DeliveryOutcome{Status: http.StatusAccepted}, r.Accept(e))
 }
 
-// TestRuntime_RefusedDeliveriesKeepTheHeldDigest: a delivery refused for its target (403) or
-// its action (410) is still held, without being queued, as the API keeps holding it: the
-// heartbeat's held digest stays equal to the API's, so it asks for no resync, and the plugin
-// is never called for it.
-func TestRuntime_RefusedDeliveriesKeepTheHeldDigest(t *testing.T) {
+// TestRuntime_RefusedDeliveriesAreHeldNotQueued: a delivery refused for its target (403) or
+// its action (410) is still held, without being queued, as the API keeps holding it (a
+// configuration change that makes it actionable applies it), and the plugin is never
+// called for it.
+func TestRuntime_RefusedDeliveriesAreHeldNotQueued(t *testing.T) {
 	f := &fakeAPI{t: t, signer: newTestSigner(t)}
 	f.effects = []map[string]any{apiEffect("e-ok", 1, 1, "activated", "active")}
 	p := &fakePlugin{}
@@ -554,14 +555,11 @@ func TestRuntime_RefusedDeliveriesKeepTheHeldDigest(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, r.Accept(excluded).Status)
 	assert.Equal(t, http.StatusGone, r.Accept(unknown).Status)
 
-	apiHeld := HeldDigest(func(yield func(string, int64)) {
-		yield("e-excluded", 3)
-		yield("e-ok", 1)
-		yield("e-unknown", 2)
-	})
-	block := r.HeartbeatBlock()
-	require.NotNil(t, block)
-	assert.Equal(t, apiHeld, block.HeldDigest, "the held set is the API's")
+	var held []string
+	for _, e := range r.Store().Filter(nil) {
+		held = append(held, fmt.Sprintf("%s:%d", e.ID(), e.Generation()))
+	}
+	assert.Equal(t, []string{"e-excluded:3", "e-ok:1", "e-unknown:2"}, held, "the held set is the API's")
 	time.Sleep(20 * time.Millisecond)
 	calls := p.Calls()
 	assert.Zero(t, countPrefix(calls, "Apply:e-excluded"), "calls = %v", calls)

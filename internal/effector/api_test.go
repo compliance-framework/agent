@@ -13,7 +13,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -38,7 +37,8 @@ type fakeAPI struct {
 	registered   int
 	statuses     []string // "id:gen:status"
 	statusBodies []map[string]any
-	resync       bool
+	lists        int  // GET /api/agent/effects requests
+	resync       bool // the heartbeat response asks for a resync, as an API before the resync was removed did
 	// answers scripts the status route per effect ID: the HTTP status of each attempt in
 	// turn, 204 once used up; 0 closes the connection (a network error).
 	answers map[string][]int
@@ -64,6 +64,7 @@ func (f *fakeAPI) handler() http.Handler {
 	mux.HandleFunc("GET /api/agent/effects", func(w http.ResponseWriter, r *http.Request) {
 		f.checkAuth(r)
 		f.mu.Lock()
+		f.lists++
 		all := make([]any, 0, len(f.effects)+len(f.rawEffects))
 		for _, e := range f.effects {
 			all = append(all, e)
@@ -116,7 +117,6 @@ func (f *fakeAPI) handler() http.Handler {
 	mux.HandleFunc("POST /api/agent/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
 		f.mu.Lock()
 		resync := f.resync
-		f.resync = false
 		f.mu.Unlock()
 		w.WriteHeader(http.StatusCreated)
 		_ = json.NewEncoder(w).Encode(map[string]any{"effector": map[string]any{
@@ -131,6 +131,12 @@ func (f *fakeAPI) checkAuth(r *http.Request) {
 	if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get(sdktypes.EffectorProtocolHeader) != "1" {
 		f.t.Errorf("%s %s: auth %q protocol %q", r.Method, r.URL.Path, r.Header.Get("Authorization"), r.Header.Get(sdktypes.EffectorProtocolHeader))
 	}
+}
+
+func (f *fakeAPI) Lists() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.lists
 }
 
 func (f *fakeAPI) Statuses() []string {
@@ -176,7 +182,7 @@ func newAPIRuntime(t *testing.T, p *fakePlugin, f *fakeAPI, opts Options) (*Runt
 }
 
 // TestRuntime_RegisterFetchHeartbeat covers registration, the paged startup fetch, a signed
-// delivery through the listener with the registered keys, the heartbeat block and a resync.
+// delivery through the listener with the registered keys, and the heartbeat block.
 func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
 	f := &fakeAPI{t: t, signer: newTestSigner(t)}
 	f.effects = []map[string]any{
@@ -223,25 +229,42 @@ func TestRuntime_RegisterFetchHeartbeat(t *testing.T) {
 	assert.Equal(t, http.StatusAccepted, resp.StatusCode)
 	waitUntil(t, "delivery reported", func() bool { return countPrefix(f.Statuses(), "e-new:1:applied") == 1 })
 
-	// Heartbeat block, then a resync that drops e-current and adds e-resync.
+	// The heartbeat block, and the response's delivery keys.
 	block := r.HeartbeatBlock()
 	require.NotNil(t, block)
 	assert.Equal(t, int64(3), block.RegistrationRevision)
-	assert.Equal(t, r.Store().HeldDigest(), block.HeldDigest)
-	f.mu.Lock()
-	f.effects = []map[string]any{apiEffect("e-behind", 2, 2, "updated", "active"), apiEffect("e-new", 1, 1, "activated", "active"), apiEffect("e-resync", 1, 0, "activated", "active")}
-	f.resync = true
-	f.mu.Unlock()
 	hb, err := client.Heartbeat.Send(t.Context(), sdktypes.Heartbeat{UUID: uuid.New(), CreatedAt: time.Now(), Effector: block})
 	require.NoError(t, err)
 	r.HandleHeartbeat(hb)
-	waitUntil(t, "resync applied and reconciled", func() bool {
-		_, ok := r.Store().Get("e-resync")
-		c := p.Calls()
-		return ok && c[len(c)-1] == "Reconcile:3"
-	})
-	_, ok := r.Store().Get("e-current")
-	assert.False(t, ok, "resync dropped an effect the API no longer holds")
+	assert.True(t, r.Verifier().HasKeys())
+}
+
+// TestRuntime_EffectsAreFetchedAtStartupOnly: the agent fetches its effects at startup and
+// never again. The heartbeat block carries the registration revision alone (no held digest),
+// and a heartbeat response asking for a resync, as an API before the resync was removed
+// could send, fetches nothing.
+func TestRuntime_EffectsAreFetchedAtStartupOnly(t *testing.T) {
+	f := &fakeAPI{t: t, signer: newTestSigner(t), resync: true}
+	f.effects = []map[string]any{apiEffect("e1", 1, 1, "activated", "active")}
+	p := &fakePlugin{}
+	r, client := newAPIRuntime(t, p, f, Options{SkipListenerForTests: true})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	waitUntil(t, "ready", r.Ready)
+	require.Equal(t, 1, f.Lists(), "the startup fetch")
+	reconciles := countPrefix(p.Calls(), "Reconcile")
+
+	block := r.HeartbeatBlock()
+	raw, err := json.Marshal(block)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"registration_revision":3}`, string(raw), "the heartbeat's effector block")
+	for range 3 {
+		hb, err := client.Heartbeat.Send(t.Context(), sdktypes.Heartbeat{UUID: uuid.New(), CreatedAt: time.Now(), Effector: block})
+		require.NoError(t, err)
+		r.HandleHeartbeat(hb)
+	}
+	time.Sleep(100 * time.Millisecond)
+	assert.Equal(t, 1, f.Lists(), "a heartbeat never fetches the effects again")
+	assert.Equal(t, reconciles, countPrefix(p.Calls(), "Reconcile"), "nor reconciles: %v", p.Calls())
 }
 
 // rawAPI is an in-process API with a raw effects list that blocks until released.
@@ -272,8 +295,8 @@ func (f *rawAPI) ReportStatus(context.Context, string, sdktypes.EffectStatusRepo
 }
 
 // TestRuntime_HeartbeatWaitsForFetchAndFetchKeepsRawDocuments: no heartbeat block before
-// the startup fetch (an empty held set would ask for a resync); fetched documents are kept
-// as the API sent them (fields the SDK doesn't know survive).
+// the startup fetch; fetched documents are kept as the API sent them (fields the SDK
+// doesn't know survive).
 func TestRuntime_HeartbeatWaitsForFetchAndFetchKeepsRawDocuments(t *testing.T) {
 	doc := `{"id":"e1","generation":1,"transition":"activated","state":"active","future-field":[1,2],` +
 		`"rule":{"id":"r","name":"R","kind":"state"},"action":{"effector-action":"notify-platform","effect":"notify","max-repeats":3},` +
@@ -289,9 +312,7 @@ func TestRuntime_HeartbeatWaitsForFetchAndFetchKeepsRawDocuments(t *testing.T) {
 
 	close(api.release)
 	waitUntil(t, "ready", r.Ready)
-	block := r.HeartbeatBlock()
-	require.NotNil(t, block)
-	assert.Equal(t, r.Store().HeldDigest(), block.HeldDigest)
+	require.NotNil(t, r.HeartbeatBlock())
 	held, _ := r.Store().Get("e1")
 	assert.Equal(t, doc, string(held.Doc))
 }
@@ -416,7 +437,7 @@ func TestRuntime_FetchDeadlines(t *testing.T) {
 	srv := serve(8, 80*time.Millisecond) // 640ms in all, each page under its 200ms deadline
 	defer srv.Close()
 	start := time.Now()
-	entries, _, err := runtimeOn(srv, fetchTimeout/scale).Fetch(t.Context())
+	entries, err := runtimeOn(srv, fetchTimeout/scale).Fetch(t.Context())
 	require.NoError(t, err)
 	assert.Len(t, entries, 8)
 	assert.Greater(t, time.Since(start), 5*time.Minute/scale, "the fetch outlasted the old single deadline")
@@ -426,7 +447,7 @@ func TestRuntime_FetchDeadlines(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second) // a test bound, not the one checked
 	defer cancel()
 	start = time.Now()
-	_, _, err = runtimeOn(endless, 300*time.Millisecond).Fetch(ctx)
+	_, err = runtimeOn(endless, 300*time.Millisecond).Fetch(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.Less(t, time.Since(start), 3*time.Second, "the whole fetch's deadline ended it")
 }
@@ -443,70 +464,6 @@ func (nopAPI) ListAllEffects(context.Context, string, string) ([]sdktypes.Effect
 }
 
 func (nopAPI) ReportStatus(context.Context, string, sdktypes.EffectStatusReport) error { return nil }
-
-// TestRuntime_ResyncDuringShutdown: heartbeats asking for a resync while Shutdown waits for
-// the background work neither race (-race) nor panic ("WaitGroup is reused before previous
-// Wait has returned").
-func TestRuntime_ResyncDuringShutdown(t *testing.T) {
-	resync := &sdktypes.HeartbeatResponse{Effector: &sdktypes.EffectorHeartbeatResponse{Resync: true}}
-	for range 100 {
-		r := New(Options{Launcher: &fakeLauncher{plugin: &fakePlugin{}}, API: func() API { return nopAPI{} },
-			SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: time.Millisecond})
-		require.NoError(t, r.Apply(t.Context(), testConfig(t)))
-		waitUntil(t, "ready", r.Ready)
-		stop, done := make(chan struct{}), make(chan struct{})
-		go func() {
-			defer close(done)
-			for {
-				select {
-				case <-stop:
-					return
-				default:
-					r.HandleHeartbeat(resync)
-				}
-			}
-		}()
-		r.Shutdown(context.Background())
-		close(stop)
-		<-done
-		assert.False(t, r.Running())
-	}
-}
-
-// listingAPI counts the effects lists (one per startup fetch or resync).
-type listingAPI struct {
-	nopAPI
-	lists atomic.Int32
-}
-
-func (a *listingAPI) ListAllEffects(context.Context, string, string) ([]sdktypes.Effect, error) {
-	a.lists.Add(1)
-	return nil, nil
-}
-
-// TestRuntime_ResyncRefusedWhileClosingRunsAfterRestart: a resync refused because the
-// runtime is shutting down doesn't leave its in-progress flag set, so once the runtime is
-// started again a resync runs.
-func TestRuntime_ResyncRefusedWhileClosingRunsAfterRestart(t *testing.T) {
-	resync := &sdktypes.HeartbeatResponse{Effector: &sdktypes.EffectorHeartbeatResponse{Resync: true}}
-	api := &listingAPI{}
-	r := New(Options{Launcher: &fakeLauncher{plugin: &fakePlugin{}}, API: func() API { return api },
-		SkipListenerForTests: true, DisableReconcileTimers: true, BootstrapRetryBase: time.Millisecond})
-	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
-	waitUntil(t, "ready", r.Ready)
-
-	// Shutting down: the resync is refused (no new background work), then Shutdown runs.
-	r.StopAccepting()
-	r.HandleHeartbeat(resync)
-	r.Shutdown(context.Background())
-
-	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
-	t.Cleanup(func() { r.Shutdown(context.Background()) })
-	waitUntil(t, "ready after the restart", r.Ready)
-	before := api.lists.Load()
-	r.HandleHeartbeat(resync)
-	waitUntil(t, "the resync to fetch the effects", func() bool { return api.lists.Load() > before })
-}
 
 // TestOutbox_ObservedAtIsWhenThePluginSawIt: observed-at is when the plugin returned the
 // status, on every attempt: a retry doesn't move it to the time the report was sent.
