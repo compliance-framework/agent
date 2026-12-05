@@ -1690,9 +1690,8 @@ func (ar *AgentRunner) SendHeartbeat(ctx context.Context, staticAgentUUID uuid.U
 	hb := buildHeartbeat(config, staticAgentUUID, time.Now().UTC())
 	var err error
 	if effectors := ar.effectorRuntime(); effectors != nil && effectors.Running() {
-		// The effector block (registration revision, held digest) needs the response:
-		// delivery keys and resync. It is nil until the runtime finished its startup fetch,
-		// so an empty held set doesn't make the API ask for a resync it doesn't need.
+		// The effector block (the registration revision) needs the response: the delivery
+		// keys. It is nil until the runtime finished its startup fetch.
 		hb.Effector = effectors.HeartbeatBlock()
 		var resp *sdktypes.HeartbeatResponse
 		if resp, err = client.Heartbeat.Send(heartbeatCtx, hb); err == nil {

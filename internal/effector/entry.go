@@ -33,9 +33,9 @@ type Entry struct {
 	// Doc is the effect object as JSON, passed to plugins as EffectRequest.effect_document.
 	Doc json.RawMessage
 
-	seq uint64 // store sequence when stored, to keep deliveries that race a full fetch
+	seq uint64 // store sequence when stored, to keep deliveries that race the startup fetch
 	// mergeSeq is the store sequence when a report the API accepted was last merged into it
-	// (Store.MergeApplied), to keep it over a full fetch that read the effect before.
+	// (Store.MergeApplied), to keep it over a startup fetch that read the effect before.
 	mergeSeq uint64
 	// produced is the generation of this effect the plugin last returned a result for, in
 	// this process (Store.MergeProduced), whether or not the API has accepted the report

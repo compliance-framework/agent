@@ -86,7 +86,7 @@ func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
 		case r.URL.Path == "/api/agent/heartbeat":
 			_ = json.NewDecoder(r.Body).Decode(&f.heartbeat)
 			w.WriteHeader(http.StatusCreated)
-			_, _ = w.Write([]byte(`{"effector":{"resync":false,"delivery_keys":[]}}`))
+			_, _ = w.Write([]byte(`{"effector":{"delivery_keys":[]}}`))
 		default:
 			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -256,8 +256,8 @@ func TestAgent_EffectorPluginEndToEnd(t *testing.T) {
 	api.mu.Lock()
 	block, _ := api.heartbeat["effector"].(map[string]any)
 	api.mu.Unlock()
-	if block["registration_revision"] != float64(7) || !strings.HasPrefix(block["held_digest"].(string), "sha256:") {
-		t.Fatalf("heartbeat effector block = %v", block)
+	if block["registration_revision"] != float64(7) || len(block) != 1 {
+		t.Fatalf("heartbeat effector block = %v, want the registration revision alone", block)
 	}
 }
 

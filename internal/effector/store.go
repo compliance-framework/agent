@@ -2,15 +2,12 @@ package effector
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"net/url"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -247,7 +244,7 @@ const (
 )
 
 // Store holds the effects in memory: effect ID to the latest generation received. It is
-// what the agent "holds" for the heartbeat digest; the API is the only durable store.
+// what the agent holds; the API is the only durable store.
 type Store struct {
 	// Now and DroppedTTL are test seams (nil, 0: time.Now, DefaultDroppedTTL).
 	Now        func() time.Time
@@ -257,8 +254,8 @@ type Store struct {
 	entries map[string]*Entry
 	seq     uint64
 	// dropped remembers, per effect dropped after a final status, the generation dropped,
-	// when, and the store sequence then, so deliveries at or below it are answered 409, and a
-	// fetch that started before the drop doesn't bring it back.
+	// when, and the store sequence then, so deliveries at or below it are answered 409, and
+	// the startup fetch doesn't bring it back if it started before the drop.
 	dropped   map[string]droppedGen
 	lastPrune time.Time
 	// local holds, per effect, the refs and links the plugin returned in this process
@@ -416,7 +413,7 @@ func (s *Store) MergeApplied(id string, gen int64, res *proto.Result, at time.Ti
 // effect (a newer generation, a replay after a crash, Reconcile) gets them whether or not
 // the API has accepted the report, even when the API built the newer generation's document
 // before it did (Offer, Replace). When gen is the held generation, it is recorded as
-// produced. Like MergeApplied, the merge survives a full fetch that read the effect before
+// produced. Like MergeApplied, the merge survives a startup fetch that read the effect before
 // it (Replace).
 func (s *Store) MergeProduced(id string, gen int64, res *proto.Result) error {
 	s.mu.Lock()
@@ -543,28 +540,29 @@ func overResult(prev, next *proto.Result) *proto.Result {
 	return out
 }
 
-// Mark returns the store's sequence, to pass to Replace after a full fetch.
+// Mark returns the store's sequence, to pass to Replace after the startup fetch.
 func (s *Store) Mark() uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.seq
 }
 
-// Replace replaces the held set with a full fetch, started when the store was at mark.
-// Entries stored after mark (deliveries that raced the fetch), or with a report merged
-// after it (the fetch may have read the effect before the API accepted the report), win
-// over fetched ones of a lower or equal generation; only a delivery after mark keeps an
-// entry the fetch doesn't have. An effect dropped after mark, at the fetched generation or
-// higher, stays dropped: the fetch may have read it before the API took the final status.
-// One dropped before mark is held again, and its drop forgotten: the API still held it
-// after the drop (the drop followed a 404 that didn't come from the API's effect route, a
-// proxy's or an instance's mid-rollout). It returns the entries that are new or changed
-// generation compared to what was held before.
-func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
+// Replace replaces the held set with the startup fetch, started when the store was at mark.
+// The fetch races deliveries (the listener is up, and the API delivers once the agent has
+// registered, before the fetch) and the helper's reports (plugins run while their queues are
+// held), and, after the runtime is stopped and started again in one process, the store
+// still holds the previous run's effects. Entries stored after mark (deliveries that raced
+// the fetch), or with a report merged after it (the fetch may have read the effect before
+// the API accepted the report), win over fetched ones of a lower or equal generation; only
+// a delivery after mark keeps an entry the fetch doesn't have. An effect dropped after mark,
+// at the fetched generation or higher, stays dropped: the fetch may have read it before the
+// API took the final status. One dropped before mark is held again, and its drop forgotten:
+// the API still held it after the drop (the drop followed a 404 that didn't come from the
+// API's effect route, a proxy's or an instance's mid-rollout).
+func (s *Store) Replace(fetched []*Entry, mark uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	next := make(map[string]*Entry, len(fetched))
-	var changed []*Entry
 	for _, e := range fetched {
 		if s.droppedAtLocked(e.ID(), e.Generation()) {
 			if s.dropped[e.ID()].seq > mark {
@@ -576,14 +574,10 @@ func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
 			next[e.ID()] = cur
 			continue
 		}
-		prev, held := s.entries[e.ID()]
-		if held {
+		if prev, held := s.entries[e.ID()]; held {
 			e.produced = max(e.produced, prev.produced) // what the plugin has acted on stays known
 		}
 		e = s.withLocalLocked(e)
-		if !held || prev.Generation() != e.Generation() {
-			changed = append(changed, e)
-		}
 		s.seq++
 		e.seq = s.seq
 		next[e.ID()] = e
@@ -599,7 +593,6 @@ func (s *Store) Replace(fetched []*Entry, mark uint64) []*Entry {
 		}
 	}
 	s.entries = next
-	return changed
 }
 
 // Filter returns the held entries for which keep returns true (all with a nil keep),
@@ -621,29 +614,4 @@ func (s *Store) Len() int {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return len(s.entries)
-}
-
-// HeldDigest is the heartbeat's held_digest: "sha256:" and the hex SHA-256 over the held
-// (effect ID, generation) pairs sorted by effect ID, each written as "<id> <generation>\n".
-// An empty set hashes the empty string.
-func (s *Store) HeldDigest() string {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return HeldDigest(func(yield func(string, int64)) {
-		for _, id := range slices.Sorted(maps.Keys(s.entries)) {
-			yield(id, s.entries[id].Generation())
-		}
-	})
-}
-
-// HeldDigest computes the held digest over (id, generation) pairs yielded in ID order.
-func HeldDigest(pairs func(yield func(string, int64))) string {
-	h := sha256.New()
-	pairs(func(id string, gen int64) {
-		h.Write([]byte(id))
-		h.Write([]byte{' '})
-		h.Write([]byte(strconv.FormatInt(gen, 10)))
-		h.Write([]byte{'\n'})
-	})
-	return "sha256:" + hex.EncodeToString(h.Sum(nil))
 }

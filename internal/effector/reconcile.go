@@ -84,7 +84,7 @@ func (r *Runtime) Reconcile(ctx context.Context, plugin string, wait bool) {
 
 // waitGate takes rt's gate for a Reconcile, waiting for the calls in flight, unless the
 // plugin is stopped (removed, or the runtime shuts down) or ctx is done first: a removed
-// plugin's call that hasn't returned yet must not hold up startup or a resync. The gate is
+// plugin's call that hasn't returned yet must not hold up startup. The gate is
 // taken with Lock, so a waiting Reconcile still keeps new calls out; when it gives up, the
 // lock is released as soon as it is acquired.
 func waitGate(ctx context.Context, rt *pluginRT) bool {
