@@ -29,6 +29,7 @@ import (
 // API contact age are exported on /metrics.
 func TestRuntime_Metrics(t *testing.T) {
 	r, l := newTestRuntime(t, &fakePlugin{}, &recordingReporter{})
+	r.setAgentID(testAgentID) // what a registration would have learned
 	s := newTestSigner(t)
 	require.NoError(t, r.Verifier().SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
 	srv := httptest.NewServer(r.Handler())

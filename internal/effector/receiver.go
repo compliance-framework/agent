@@ -70,6 +70,9 @@ type Deliveries interface {
 	Accept(e *Entry) DeliveryOutcome
 	// Ready reports whether startup completed (/readyz).
 	Ready() bool
+	// AgentID is this agent's ID, "" until a registration has named it: a delivery must
+	// name it in agent-id (recipient.go).
+	AgentID() string
 }
 
 // Receiver is the effector listener: POST /v1/webhook, GET /healthz, /readyz and, with
@@ -227,6 +230,18 @@ func (rc *Receiver) webhook(w http.ResponseWriter, r *http.Request) {
 	var msg webhookBody
 	if err := json.Unmarshal(body, &msg); err != nil {
 		rc.reject(w, http.StatusBadRequest, "malformed-body", err.Error())
+		return
+	}
+	// Every agent trusts the same key: a delivery captured at another agent verifies here
+	// too. Its agent-id, inside the signed bytes, says whom it is for (recipient.go).
+	own := rc.Deliveries.AgentID()
+	if own == "" {
+		// No registration has named the agent yet, as without keys: the API retries.
+		rc.reject(w, http.StatusServiceUnavailable, "no-agent-id", "the agent doesn't know its ID yet; retry")
+		return
+	}
+	if !sameAgent(msg.AgentID, own) {
+		rc.reject(w, http.StatusMisdirectedRequest, "wrong-recipient", "the delivery doesn't name this agent in agent-id")
 		return
 	}
 	if msg.Type != sdktypes.EffectorEventVerify && rc.Verifier.Seen(id) {

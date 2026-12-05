@@ -43,7 +43,9 @@ func withRequestHeaders(ctx context.Context, h http.Header) context.Context {
 	return context.WithValue(ctx, requestHeadersKey{}, h)
 }
 
-// headerTransport adds the headers a request's context carries (withRequestHeaders).
+// headerTransport adds the headers a request's context carries (withRequestHeaders), and
+// records the agent ID of the token a request is accepted with when its context asks for it
+// (withAgentIDCapture).
 type headerTransport struct{ base http.RoundTripper }
 
 func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -51,20 +53,24 @@ func (t headerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if base == nil {
 		base = http.DefaultTransport
 	}
-	h, _ := req.Context().Value(requestHeadersKey{}).(http.Header)
-	if len(h) == 0 {
-		return base.RoundTrip(req)
+	out := req
+	if h, _ := req.Context().Value(requestHeadersKey{}).(http.Header); len(h) > 0 {
+		out = req.Clone(req.Context())
+		for k, v := range h {
+			out.Header[k] = v
+		}
 	}
-	req = req.Clone(req.Context())
-	for k, v := range h {
-		req.Header[k] = v
+	resp, err := base.RoundTrip(out)
+	if err == nil {
+		captureAgentID(req.Context(), req.Header.Get("Authorization"), resp.StatusCode)
 	}
-	return base.RoundTrip(req)
+	return resp, err
 }
 
 // HeaderClient returns a copy of c (http.DefaultClient when nil) whose transport adds the
-// headers a request's context carries, for the SDK client NewSDKAPI's request function
-// belongs to. Other requests are sent unchanged.
+// headers a request's context carries, and learns the agent's ID from the registration's
+// token, for the SDK client NewSDKAPI's request function belongs to. Other requests are sent
+// unchanged.
 func HeaderClient(c *http.Client) *http.Client {
 	if c == nil {
 		c = http.DefaultClient

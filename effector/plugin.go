@@ -36,12 +36,10 @@
 // and so does the agent, so the effect never gets it back. A result whose links are all
 // dropped leaves the effect without links.
 //
-// Refs and links are untrusted: they are data round-tripped through the API, which the
-// agent can't verify, and the agent checks only the effect's target, never them. A plugin
-// must never let refs or links choose or widen the target. A plugin keeping a target-like
-// value in refs (a channel, a repository, a message's conversation) must check that it
-// matches the effect's target before acting on it, and act on the target, or start
-// afresh, when it doesn't.
+// Refs and links are the plugin's own state, round-tripped through the API: a plugin may
+// rely on them, for example on the Slack conversation of the messages it posted. The agent
+// checks only the effect's target, never them. Only a compromised API or a stolen agent key
+// could change them on the way, and both are outside the threat model.
 //
 // Parameter names: a capability's params_schema (Capability.params_schema) must name its
 // properties, at every depth, in lowercase snake_case (layout, on.repeated.text,

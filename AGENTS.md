@@ -144,10 +144,10 @@ change here must keep working with them.
   object it decodes into a struct (`target` and `Target`; the set comes from `effectFields`' types), or an exact
   duplicate key in any object: parsers disagree on which one wins. Map keys (evidence labels, params, refs) are
   matched exactly by every parser, so case variants there are accepted.
-- `applied.refs` and `applied.links` in an effect document are untrusted: data round-tripped
-  through the API, never checked by the agent, which checks only the target. A plugin must
-  never let them choose or widen the target, and must check that any target-like value in
-  refs (a channel, a repository) matches the effect's target before acting on it.
+- `applied.refs` and `applied.links` in an effect document are the plugin's own state,
+  round-tripped through the API: a plugin may rely on them (the Slack conversation of its
+  messages, say). The agent checks only the target, never them. Only a compromised API or a
+  stolen agent key could change them on the way, and both are outside the threat model.
 - When adding an agent-owned prop, add it to the list under "Domain rules" below too.
 
 ## Change together
@@ -174,6 +174,10 @@ change here must keep working with them.
   gated on it.
 - **Storage failure doesn't drop evidence.** If artifact storage fails, the evidence is still
   sent, without digests.
+- **Delivery recipient.** Every agent trusts the API's one signing key, so the listener refuses (421
+  `wrong-recipient`) a verified delivery whose `agent-id` isn't this agent's ID, `effector.verify` included, before
+  anything else uses it. The ID comes from the `agent_id` claim of the token the registration was accepted with
+  (`internal/effector/recipient.go`); keep the check ahead of the `webhook-id` dedup and the hand-off to the runtime.
 - **OCI policy bundles.** The agent evaluates the extracted `policies/` subdirectory, and that
   directory is what is uploaded as the bundle. Never write files into it (e.g. caches or
   records): they would change the bundle's digest.
