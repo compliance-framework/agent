@@ -445,11 +445,11 @@ func TestSDKAPI_EachPageGetsItsOwnDeadline(t *testing.T) {
 }
 
 // TestRuntime_FetchDeadlines: with the per-page deadline and the whole fetch's at their
-// production values scaled down 600 times, a fetch that takes longer than the single
-// 5-minute deadline did (500ms here), each page well under its own deadline, completes;
+// production values scaled down 300 times, a fetch that takes longer than the single
+// 5-minute deadline did (1s here), each page well under its own deadline, completes;
 // one that pages on past the whole fetch's deadline fails with it.
 func TestRuntime_FetchDeadlines(t *testing.T) {
-	const scale = 600
+	const scale = 300
 	serve := func(pages int, delay time.Duration) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			idx, _ := strconv.Atoi(r.URL.Query().Get("cursor"))
@@ -477,12 +477,16 @@ func TestRuntime_FetchDeadlines(t *testing.T) {
 		return New(Options{API: func() API { return api }, InstanceID: uuid.New(), FetchTimeoutOverride: fetchTimeout, SkipListenerForTests: true})
 	}
 
-	srv := serve(8, 80*time.Millisecond) // 640ms in all, each page under its 200ms deadline
+	// Each page takes 80ms against a 400ms page deadline: 320ms of margin per page, so a
+	// loaded machine (-race, -cpu=1) doesn't fail a page. 14 pages take at least 1.12s,
+	// longer than the old single deadline (1s at this scale) whatever the load.
+	const pages = 14
+	srv := serve(pages, 80*time.Millisecond)
 	defer srv.Close()
 	start := time.Now()
 	entries, err := runtimeOn(srv, fetchTimeout/scale).Fetch(t.Context())
 	require.NoError(t, err)
-	assert.Len(t, entries, 8)
+	assert.Len(t, entries, pages)
 	assert.Greater(t, time.Since(start), 5*time.Minute/scale, "the fetch outlasted the old single deadline")
 
 	endless := serve(0, 10*time.Millisecond)
