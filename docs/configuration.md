@@ -388,12 +388,14 @@ What the agent does with them:
   the scheduler and never get the `ApiHelper` (no evidence).
 - A call during which the plugin process exits isn't reported: the effect is delivered again, by the retry or the
   restart's replay. Once the process has crashed during 3 consecutive calls for the same effect generation, the effect
-  is reported `failed` ("the effector plugin exited during the call 3 times") and the plugin isn't called for that
-  generation again: no retry, and replays, `Reconcile` and `ListEffects` leave it out. A new generation is called as
-  usual, and a call that returns resets the count. A kill by the agent (a configuration change's restart, the plugin's
-  removal, shutdown) doesn't count. The agent can't tell which call crashed the process, so every call in flight
-  counts the crash; an effect with a crash counted then runs alone until a call for it returns, so one that was only in
-  flight is cleared, and only an effect that crashes the process by itself reaches 3.
+  is reported `failed` ("the effector plugin exited during the call 3 times") and, while the agent runs, the plugin
+  isn't called for that generation again: no retry, and replays, `Reconcile` and `ListEffects` leave it out. The counts
+  are kept in memory only: after an agent restart the startup fetch brings the generation back, so it can crash the
+  plugin up to 3 more times, and is then reported `failed` again. A new generation is called as usual, and a call that
+  returns resets the count. A kill by the agent (a configuration change's restart, the plugin's removal, shutdown)
+  doesn't count. The agent can't tell which call crashed the process, so every call in flight counts the crash; an
+  effect with a crash counted then runs alone until a call for it returns, so one that was only in flight is cleared,
+  and only an effect that crashes the process by itself reaches 3.
 - Startup: start the plugins, register the actions with the API (`PUT /api/agent/instances/{id}/effector`), fetch every
   effect, apply or clear what the API has no status for at the current generation, `Reconcile` every plugin at once
   (each up to its `reconcile_timeout`, so a slow one doesn't hold up the others), then `/readyz` answers 200. The

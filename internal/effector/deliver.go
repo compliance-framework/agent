@@ -47,7 +47,8 @@ const maxCallCrashes = 3
 var crashedMessage = fmt.Sprintf("the effector plugin exited during the call %d times", maxCallCrashes)
 
 // givenUp reports whether e's generation was given up on after maxCallCrashes: the plugin
-// isn't called for it again (execFor, entriesFor).
+// isn't called for it again (execFor, entriesFor) until the agent restarts, as the counts
+// aren't persisted (Store.crashes).
 func (r *Runtime) givenUp(e *Entry) bool {
 	return r.store.Crashes(e.ID(), e.Generation()) >= maxCallCrashes
 }

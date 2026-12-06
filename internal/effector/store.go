@@ -266,7 +266,10 @@ type Store struct {
 	local map[string]*localRecord
 	// crashes counts, per effect, the consecutive calls for its held generation during which
 	// the plugin process crashed (CallCrashed). An entry goes when a call for it returns, a
-	// newer generation is stored, or the effect is dropped.
+	// newer generation is stored, or the effect is dropped. The counts are in memory only, so
+	// a generation given up on (givenUp) is given up on until the agent restarts: the startup
+	// fetch then brings it back with no count, and it can crash the plugin up to
+	// maxCallCrashes more times before it is reported failed again.
 	crashes map[string]callCrashes
 }
 
