@@ -1,0 +1,2 @@
+lisa-design:
+- N1 (owner, 2026-12-06): the R60 leniency skip uses the merged declared config's IsEffector() && IsEnabled(); a disabled effector plugin is treated as a collector (file-referenced unset = warning, overlay-introduced = env-missing). K6 only changed resolveEnv, so validate and the reconciler follow through it. Action config of disabled plugins is unchanged (out of scope).
