@@ -30,8 +30,8 @@ type ExecFunc func(ctx context.Context, t Task) (retry bool)
 //   - failed calls are retried with exponential backoff until they succeed or a newer
 //     generation replaces them;
 //   - calls hold gate for reading, so Reconcile (which takes it for writing) never runs
-//     while calls for the plugin are in flight, and vice versa. A task exclusive reports
-//     true for holds it for writing: its call runs alone.
+//     while calls for the plugin are in flight, and vice versa. A task whose exclusive
+//     reports true holds gate for writing, so its call runs alone.
 type queue struct {
 	exec      ExecFunc
 	gate      *sync.RWMutex
