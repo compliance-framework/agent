@@ -107,6 +107,42 @@ func TestResolveEnv_EffectorPluginConfigHasNoLeniency(t *testing.T) {
 	}
 }
 
+// TestResolveEnv_DisabledEffectorPluginKeepsLeniency: a disabled effector plugin never runs,
+// so an unset variable its config file references is the R60 warning, as for a collector, and
+// the value is passed unchanged. One an overlay introduced still fails with env-missing, and a
+// change that enables the plugin brings back the effector plugin's env-missing error.
+func TestResolveEnv_DisabledEffectorPluginKeepsLeniency(t *testing.T) {
+	unset := func(string) (string, bool) { return "", false }
+	disabled := strings.NewReplacer(
+		"    type: effector\n", "    type: effector\n    enabled: false\n",
+		"      bot_token: ${env:CCF_TEST_SLACK_TOKEN}", "      bot_token: ${env:CCF_TEST_UNSET}",
+		"          channel_token: ${env:CCF_TEST_SLACK_TOKEN}\n", "",
+	).Replace(effectorConfig)
+	base := mustLoadBase(t, "yaml", disabled)
+	resolved, warnings, err := resolveEnv(base.declared, base.declared, unset)
+	if err != nil {
+		t.Fatalf("disabled effector plugin config: %v", err)
+	}
+	if len(warnings) != 1 || warnings[0].Path != "/plugins/slack/config/bot_token" || warnings[0].Code != agentconfig.FieldCodeEnvMissing {
+		t.Fatalf("warnings = %+v, want one env-missing warning for the disabled effector plugin", warnings)
+	}
+	if got := resolved.Plugins["slack"].Config["bot_token"]; got != "${env:CCF_TEST_UNSET}" {
+		t.Fatalf("slack bot_token = %q, want the literal unchanged", got)
+	}
+
+	// An overlay that introduces the unset variable still fails, as for a collector.
+	file := mustLoadBase(t, "yaml", strings.Replace(disabled, "${env:CCF_TEST_UNSET}", "xoxb-1", 1))
+	if _, _, err := resolveEnv(base.declared, file.declared, unset); !errors.Is(err, agentconfig.ErrEnvMissing) {
+		t.Fatalf("overlay-introduced: err = %v, want env-missing", err)
+	}
+
+	// An overlay that enables the plugin gets the enabled effector plugin's error.
+	enabled := mustLoadBase(t, "yaml", strings.Replace(disabled, "    enabled: false\n", "    enabled: true\n", 1))
+	if _, _, err := resolveEnv(enabled.declared, base.declared, unset); !errors.Is(err, agentconfig.ErrEnvMissing) || !strings.Contains(err.Error(), "/plugins/slack/config/bot_token") {
+		t.Fatalf("enabled: err = %v, want env-missing at /plugins/slack/config/bot_token", err)
+	}
+}
+
 func TestLoadBase_EffectorValidation(t *testing.T) {
 	cases := []struct {
 		name, yaml, want string

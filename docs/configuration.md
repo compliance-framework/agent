@@ -197,9 +197,11 @@ example `policy_data` or `labels`) a placeholder is not resolved: in the file it
 as it always was, and reported as a warning; a remote overlay that puts one there is rejected. `CCF_API_AUTH_*` may
 never be referenced. An unset variable that the **file** references is a warning, and the value reaches the plugin
 unchanged (the literal `${env:NAME}`), exactly as before placeholders were resolved (R60). That leniency is for
-collector plugins only: in an effector plugin's `config`, as in an action's `config`, an unset variable is an error
-(`env-missing`), in the file and in an overlay, rather than reach the plugin as a literal credential. The agent then
-doesn't start; a file edit is `failed` and retried with a backoff, keeping the running configuration. An unset
+collector plugins and disabled effector plugins only: in an enabled effector plugin's `config`, as in an action's
+`config`, an unset variable is an error (`env-missing`), in the file and in an overlay, rather than reach the plugin as
+a literal credential. The agent then doesn't start; a file edit is `failed` and retried with a backoff, keeping the
+running configuration. A disabled effector plugin never runs, so its unset variable stays a warning until a change
+enables it. An unset
 variable that a remote overlay introduces fails the revision with `env-missing`; the error names the variable, never
 a value. Reports,
 redaction and the configuration digest always use the unresolved placeholder, so rotating a secret never changes them
