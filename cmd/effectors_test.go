@@ -100,8 +100,12 @@ func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
 		case r.URL.Path == "/api/auth/agent/token":
 			_, _ = w.Write([]byte(`{"access_token":"` + effectorAgentToken + `","token_type":"bearer","expires_in":3600}`))
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/effector"):
-			_ = json.NewDecoder(r.Body).Decode(&f.registered)
-			f.registrations = append(f.registrations, effectorRegistration{r.URL.Path, f.registered})
+			// A map of its own: decoding into f.registered would reuse the last body's map, so
+			// every recorded registration would be the latest one, with earlier ones' keys.
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			f.registered = body
+			f.registrations = append(f.registrations, effectorRegistration{r.URL.Path, body})
 			_, _ = w.Write([]byte(`{"data":{"revision":7,"delivery-keys":[` + key + `]}}`))
 		case r.URL.Path == "/api/agent/effects":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": append([]map[string]any{}, f.effects...), "meta": map[string]any{}})
@@ -341,8 +345,8 @@ func TestApplyEffectors_RemovingTheLastPluginDeregisters(t *testing.T) {
 	ar := startEffectorAgent(t, effectorAgentConfig(t, api, bin, nil))
 	regs := api.Registrations()
 	last := regs[len(regs)-1]
-	if actions, _ := last.body["actions"].([]any); len(actions) != 1 {
-		t.Fatalf("registration = %v, want the plugin's action", last.body)
+	if actions, _ := last.body["actions"].([]any); len(actions) != 1 || last.body["base-url"] != "https://agent.example.test" {
+		t.Fatalf("registration = %v, want the plugin's action and the public URL", last.body)
 	}
 
 	collectorOnly := &agentConfig{Daemon: true, Plugins: map[string]*agentPlugin{"collector": {Source: "./c"}}}
@@ -354,13 +358,17 @@ func TestApplyEffectors_RemovingTheLastPluginDeregisters(t *testing.T) {
 	}
 	regs = api.Registrations()
 	empty := regs[len(regs)-1]
+	// The records are separate bodies, so comparing the two below compares two registrations.
+	if actions, _ := last.body["actions"].([]any); len(actions) != 1 {
+		t.Fatalf("the earlier registration now reads %v: the fake API recorded one body for both", last.body)
+	}
 	if actions, ok := empty.body["actions"].([]any); !ok || len(actions) != 0 {
 		t.Fatalf("last registration = %v, want an empty action set", empty.body)
 	}
 	if plugins, ok := empty.body["plugins"].([]any); !ok || len(plugins) != 0 {
 		t.Fatalf("last registration = %v, want no plugins", empty.body)
 	}
-	if empty.path != last.path || empty.body["base-url"] != last.body["base-url"] || empty.body["base-url"] != "https://agent.example.test" {
+	if empty.path != last.path || empty.body["base-url"] != last.body["base-url"] {
 		t.Fatalf("registration without actions at %s %v, want %s %v", empty.path, empty.body["base-url"], last.path, last.body["base-url"])
 	}
 
