@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/go-hclog"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 // Restart backoff for crashed plugins (plugin-runtime.md#processes).
@@ -84,18 +85,50 @@ func (s *Supervisor) logger() hclog.Logger {
 // Start launches and initializes spec's plugin (Describe, Configure, ValidateAction for
 // every action) and supervises it. An error leaves nothing running.
 func (s *Supervisor) Start(ctx context.Context, spec *PluginSpec) error {
+	_, err := s.start(ctx, spec, false)
+	return err
+}
+
+// StartOrRetry is Start for the agent's startup. A Configure error that isn't the plugin
+// refusing the configuration (any answer but InvalidArgument: slack-notify answers
+// Unavailable while Slack is unreachable) doesn't fail it, so a plugin's dependency being
+// down when the agent starts doesn't stop the agent. Once the agent's own checks of the
+// actions against the manifest Describe returned pass (checkActions), the plugin is
+// supervised unconfigured, with that manifest: the watcher retries it with the restart
+// backoff, each failure logged and counted (ccf_effector_plugin_start_failures_total), and
+// calls OnRestart, which replays its effects and reconciles, once it is up. It returns that
+// Configure error as retrying (nil when the plugin started). Any other error, a refusal
+// included, leaves nothing running, as Start.
+func (s *Supervisor) StartOrRetry(ctx context.Context, spec *PluginSpec) (retrying, err error) {
+	return s.start(ctx, spec, true)
+}
+
+func (s *Supervisor) start(ctx context.Context, spec *PluginSpec, retryConfigure bool) (retrying, err error) {
 	s.mu.Lock()
 	_, running := s.plugins[spec.Name]
 	s.mu.Unlock()
 	if running {
-		return fmt.Errorf("effector plugin %s is already running", spec.Name)
+		return nil, fmt.Errorf("effector plugin %s is already running", spec.Name)
 	}
 	sp := s.newSupervised(spec)
-	if err := s.launch(ctx, sp); err != nil {
-		return err
+	err = s.launch(ctx, sp)
+	var configure *configureError
+	if retryConfigure && errors.As(err, &configure) {
+		sp.mu.RLock()
+		manifest := sp.manifest
+		sp.mu.RUnlock()
+		if cerr := checkActions(manifest, spec.Actions); cerr != nil {
+			return nil, fmt.Errorf("effector plugin %s: %w", spec.Name, cerr)
+		}
+		s.Metrics.pluginStartFailure(spec.Name)
+		s.add(sp)
+		return err, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	s.add(sp)
-	return nil
+	return nil, nil
 }
 
 // Supervise supervises spec's plugin without starting it first: the watcher finds it down
@@ -149,6 +182,16 @@ func (s *Supervisor) launch(ctx context.Context, sp *supervised) error {
 	manifest, err := initPlugin(ctx, client, spec, helper)
 	if err != nil {
 		proc.Kill()
+		if manifest != nil {
+			// Configure failed without refusing the configuration (configureError): keep what
+			// Describe returned, so a plugin StartOrRetry leaves to retry registers its
+			// actions as a running one does.
+			sp.mu.Lock()
+			if sp.manifest == nil {
+				sp.manifest = manifest
+			}
+			sp.mu.Unlock()
+		}
 		return fmt.Errorf("effector plugin %s: %w", spec.Name, err)
 	}
 	sp.mu.Lock()
@@ -184,7 +227,16 @@ func IsRefused(err error) bool {
 	return errors.As(err, &r)
 }
 
-// initPlugin runs Describe, Configure and ValidateAction for every action.
+// configureError is a Configure call that failed without the plugin refusing the
+// configuration (any answer but InvalidArgument): retrying it may succeed.
+type configureError struct{ err error }
+
+func (e *configureError) Error() string { return e.err.Error() }
+func (e *configureError) Unwrap() error { return e.err }
+
+// initPlugin runs Describe, Configure and ValidateAction for every action. When Configure
+// fails without refusing the configuration, the error is a configureError and the manifest
+// is returned with it.
 func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.HelperServer) (*proto.Manifest, error) {
 	cctx, cancel := context.WithTimeout(ctx, DefaultConfigureTimeout)
 	defer cancel()
@@ -205,7 +257,11 @@ func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.
 	cctx2, cancel2 := context.WithTimeout(ctx, DefaultConfigureTimeout)
 	defer cancel2()
 	if _, err := client.Configure(cctx2, &proto.ConfigureRequest{Config: cfg}, helper); err != nil {
-		return nil, refusedIf(fmt.Errorf("configure: %w", err))
+		err = fmt.Errorf("configure: %w", err)
+		if status.Code(err) == codes.InvalidArgument {
+			return nil, refused(err)
+		}
+		return manifest, &configureError{err}
 	}
 	if err := validateActions(ctx, client, manifest, spec.Actions); err != nil {
 		return nil, err
@@ -213,48 +269,14 @@ func initPlugin(ctx context.Context, client Plugin, spec *PluginSpec, helper ef.
 	return manifest, nil
 }
 
-// validateActions checks each action against the manifest (effect declared, target schemes
-// declared, rule kinds supported, params, and what the API's registration validation would
-// refuse: rule kinds, on-clear, scheme names, value patterns, a NUL character) and runs the
-// plugin's ValidateAction.
+// validateActions checks each action against the manifest (checkAction) and runs the
+// plugin's ValidateAction for each action those checks let through.
 func validateActions(ctx context.Context, client Plugin, manifest *proto.Manifest, actions map[string]*ActionSpec) error {
 	var errs []error
-	refuse := func(err ...error) {
-		for _, e := range err {
-			errs = append(errs, refused(e))
-		}
-	}
 	for _, a := range sortedActions(actions) {
-		capability := CapabilityFor(manifest, a.Effect)
-		if capability == nil {
-			refuse(fmt.Errorf("action %s: the plugin does not declare effect %q", a.Name, a.Effect))
-			continue
-		}
-		schemes := map[string]bool{}
-		for _, ts := range capability.GetTargetSchemes() {
-			schemes[ts.GetName()] = true
-		}
-		for _, p := range append(slices.Clone(a.Include), a.Exclude...) {
-			pat, err := targets.ParsePattern(p)
-			if err != nil {
-				refuse(fmt.Errorf("action %s: %w", a.Name, err))
-				continue
-			}
-			if !schemes[pat.Scheme] {
-				refuse(fmt.Errorf("action %s: target pattern %q uses scheme %q, which the plugin does not declare for effect %q", a.Name, p, pat.Scheme, a.Effect))
-			}
-		}
-		for _, k := range a.RuleKinds {
-			if !slices.Contains(capability.GetRuleKinds(), k) {
-				refuse(fmt.Errorf("action %s: rule kind %q is not supported by effect %q", a.Name, k, a.Effect))
-			}
-		}
-		refuse(checkActionParams(a, capability.GetParamsSchema())...)
-		refuse(checkRegistrationAction(a, capability)...)
-		refuse(checkRegistrationNUL(a, capability)...)
-		cfg, err := toStruct(a.Config)
-		if err != nil {
-			refuse(fmt.Errorf("action %s: config: %w", a.Name, err))
+		cfg, validate, refusals := checkAction(manifest, a)
+		errs = append(errs, refusals...)
+		if !validate {
 			continue
 		}
 		vctx, cancel := context.WithTimeout(ctx, DefaultConfigureTimeout)
@@ -265,10 +287,67 @@ func validateActions(ctx context.Context, client Plugin, manifest *proto.Manifes
 			continue
 		}
 		for _, msg := range resp.GetErrors() {
-			refuse(fmt.Errorf("action %s: %s", a.Name, msg))
+			errs = append(errs, refused(fmt.Errorf("action %s: %s", a.Name, msg)))
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// checkActions runs the agent's own checks (checkAction) on every action, without the
+// plugin: for a plugin that isn't configured yet (StartOrRetry).
+func checkActions(manifest *proto.Manifest, actions map[string]*ActionSpec) error {
+	var errs []error
+	for _, a := range sortedActions(actions) {
+		_, _, refusals := checkAction(manifest, a)
+		errs = append(errs, refusals...)
+	}
+	return errors.Join(errs...)
+}
+
+// checkAction checks action a against the manifest (effect declared, target schemes
+// declared, rule kinds supported, params, and what the API's registration validation would
+// refuse: rule kinds, on-clear, scheme names, value patterns, a NUL character). Every error
+// is a RefusedError. It returns the action's config for ValidateAction, and whether the
+// action can be validated by the plugin (its effect is declared and its config converts).
+func checkAction(manifest *proto.Manifest, a *ActionSpec) (cfg *structpb.Struct, validate bool, errs []error) {
+	refuse := func(err ...error) {
+		for _, e := range err {
+			errs = append(errs, refused(e))
+		}
+	}
+	capability := CapabilityFor(manifest, a.Effect)
+	if capability == nil {
+		refuse(fmt.Errorf("action %s: the plugin does not declare effect %q", a.Name, a.Effect))
+		return nil, false, errs
+	}
+	schemes := map[string]bool{}
+	for _, ts := range capability.GetTargetSchemes() {
+		schemes[ts.GetName()] = true
+	}
+	for _, p := range append(slices.Clone(a.Include), a.Exclude...) {
+		pat, err := targets.ParsePattern(p)
+		if err != nil {
+			refuse(fmt.Errorf("action %s: %w", a.Name, err))
+			continue
+		}
+		if !schemes[pat.Scheme] {
+			refuse(fmt.Errorf("action %s: target pattern %q uses scheme %q, which the plugin does not declare for effect %q", a.Name, p, pat.Scheme, a.Effect))
+		}
+	}
+	for _, k := range a.RuleKinds {
+		if !slices.Contains(capability.GetRuleKinds(), k) {
+			refuse(fmt.Errorf("action %s: rule kind %q is not supported by effect %q", a.Name, k, a.Effect))
+		}
+	}
+	refuse(checkActionParams(a, capability.GetParamsSchema())...)
+	refuse(checkRegistrationAction(a, capability)...)
+	refuse(checkRegistrationNUL(a, capability)...)
+	cfg, err := toStruct(a.Config)
+	if err != nil {
+		refuse(fmt.Errorf("action %s: config: %w", a.Name, err))
+		return nil, false, errs
+	}
+	return cfg, true, errs
 }
 
 // CapabilityFor returns the manifest capability declaring effect.
@@ -383,6 +462,7 @@ func (s *Supervisor) restart(sp *supervised) bool {
 			sp.upSince = time.Now()
 			return true
 		}
+		s.Metrics.pluginStartFailure(sp.name)
 		sp.logger.Error("Effector plugin restart failed", "error", err, "retry_in", sp.delay)
 	}
 }

@@ -216,7 +216,9 @@ func (r *Runtime) plugin(name string) *pluginRT {
 }
 
 // Apply starts the runtime with cfg, or applies a changed configuration to a running one.
-// An error at start leaves nothing running.
+// An error at start leaves nothing running. A plugin whose Configure fails at start without
+// refusing the configuration isn't one: it is retried with backoff while the others run
+// (startPlugin, Supervisor.StartOrRetry).
 func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -230,7 +232,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	r.released.Store(false)
 	r.outbox.Store(newOutbox(r, r.ctx))
 	for _, name := range sortedKeys(cfg.Plugins) {
-		if err := r.startPlugin(ctx, cfg.Plugins[name]); err != nil {
+		if err := r.startPlugin(ctx, cfg.Plugins[name], true); err != nil {
 			r.stopAllLocked(ctx)
 			r.cancel()
 			return err
@@ -276,7 +278,14 @@ func (r *Runtime) setClosing(closing bool) {
 // startPlugin starts spec's process and its queue. The queue is held until startup's step
 // 4 (bootstrap releases every queue), so a plugin a configuration change adds during
 // startup doesn't start calls before it either.
-func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec) error {
+//
+// At startup, a Configure error that isn't a refusal doesn't fail it (Supervisor.StartOrRetry):
+// the plugin is registered with its actions, from its manifest, but not configured; its
+// deliveries get 503 (plugin-unavailable), its fetched effects stay held and its calls are
+// dropped, and the supervisor's restart replays them and reconciles once it is up. Readiness
+// doesn't wait for it. A configuration change keeps failing on any error (Supervisor.Start):
+// the agent falls back to the previous configuration.
+func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec, atStartup bool) error {
 	rt := &pluginRT{gate: &sync.RWMutex{}, stop: make(chan struct{}), specChanged: make(chan struct{}, 1)}
 	rt.spec.Store(spec)
 	rt.q = newQueue(r.ctx, spec.MaxConcurrency, r.execFor(spec.Name), rt.gate)
@@ -293,7 +302,18 @@ func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec) error {
 	if r.released.Load() {
 		rt.q.Release() // startup is past step 4 (released is set before bootstrap releases)
 	}
-	if err := r.sup.Start(ctx, spec); err != nil {
+	var err error
+	if atStartup {
+		var retrying error
+		retrying, err = r.sup.StartOrRetry(ctx, spec)
+		if retrying != nil {
+			r.logger.Warn("Effector plugin could not be configured; retrying it with backoff (its deliveries are answered 503 until it is up)",
+				"plugin", spec.Name, "error", retrying)
+		}
+	} else {
+		err = r.sup.Start(ctx, spec)
+	}
+	if err != nil {
 		r.pmu.Lock()
 		delete(r.plugins, spec.Name)
 		r.pmu.Unlock()

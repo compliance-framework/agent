@@ -35,6 +35,10 @@ type fakePlugin struct {
 	manifest func(m *proto.Manifest)
 	// configureErr and validateErr are what Configure and ValidateAction return as errors.
 	configureErr, validateErr error
+	// configure, when set, is called with the number of the Configure call (from 1) before
+	// configureErr: an error it returns is Configure's.
+	configure  func(n int) error
+	configures int
 }
 
 func (p *fakePlugin) Params() []map[string]any {
@@ -80,7 +84,14 @@ func (p *fakePlugin) Configure(_ context.Context, _ *proto.ConfigureRequest, hel
 	p.record("Configure")
 	p.mu.Lock()
 	p.helper = helper
+	p.configures++
+	n := p.configures
 	p.mu.Unlock()
+	if p.configure != nil {
+		if err := p.configure(n); err != nil {
+			return nil, err
+		}
+	}
 	if p.configureErr != nil {
 		return nil, p.configureErr
 	}
@@ -153,9 +164,10 @@ func (p *fakeProc) Ping() error {
 func (p *fakeProc) Kill() { p.exited.Store(true) }
 
 // fakeLauncher launches fakePlugins; every launch shares plugin (a new process of the same
-// plugin binary).
+// plugin binary), or byName's plugin for the spec's name.
 type fakeLauncher struct {
 	plugin   *fakePlugin
+	byName   map[string]*fakePlugin
 	mu       sync.Mutex
 	procs    []*fakeProc
 	launches int
@@ -168,7 +180,7 @@ func (l *fakeLauncher) FailNext(n int) {
 	l.mu.Unlock()
 }
 
-func (l *fakeLauncher) Launch(context.Context, *PluginSpec, hclog.Logger) (Plugin, Process, error) {
+func (l *fakeLauncher) Launch(_ context.Context, spec *PluginSpec, _ hclog.Logger) (Plugin, Process, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.failNext > 0 {
@@ -178,6 +190,9 @@ func (l *fakeLauncher) Launch(context.Context, *PluginSpec, hclog.Logger) (Plugi
 	l.launches++
 	p := &fakeProc{}
 	l.procs = append(l.procs, p)
+	if plugin, ok := l.byName[spec.Name]; ok {
+		return plugin, p, nil
+	}
 	return l.plugin, p, nil
 }
 

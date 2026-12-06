@@ -177,7 +177,9 @@ func newAPIRuntime(t *testing.T, p *fakePlugin, f *fakeAPI, opts Options) (*Runt
 	client := sdk.NewClient(HeaderClient(srv.Client()), &sdk.Config{BaseURL: srv.URL, AgentAuth: &sdk.AgentAuthConfig{
 		ClientID: "123e4567-e89b-12d3-a456-426614174000", ClientSecret: "s",
 	}})
-	opts.Launcher = &fakeLauncher{plugin: p}
+	if opts.Launcher == nil {
+		opts.Launcher = &fakeLauncher{plugin: p}
+	}
 	api := NewSDKAPI(client.Effector, client.NewRequest)
 	opts.API = func() API { return api }
 	opts.InstanceID = uuid.MustParse("7d3f7a4e-8a68-4f57-9a8f-3b8f0b9d6c11")

@@ -349,9 +349,15 @@ Rules, checked at startup (and on every overlay):
   plugin declares the action's `effect`, the schemes of its target patterns and its `rule_kinds`, and that what the
   registration sends passes the API's checks (at least one known rule kind, an on-clear of `revert`, `resolve` or
   `none`, valid scheme names and value patterns), then calls `ValidateAction`. Any failure at startup stops the agent
-  (exit 1). On a reload or an overlay the new configuration
-  fails to start: the agent falls back to the previous one and reports the failure. A configuration the plugin refused
-  (one of these checks failed, or `Configure` or `ValidateAction` answered `InvalidArgument`) is reported
+  (exit 1), except a `Configure` error other than `InvalidArgument` (a plugin waiting for something it depends on:
+  slack-notify answers `Unavailable` while Slack is unreachable). Then the agent starts, collectors and the other
+  effector plugins included, once the checks above pass against the manifest `Describe` returned. That plugin is
+  registered with its actions as usual but isn't configured: its `Configure` is retried with the restart backoff (1s
+  doubling to 1m), each failure logged and counted in `ccf_effector_plugin_start_failures_total{plugin}`; its
+  deliveries get 503 (`plugin-unavailable`), which the API retries; and its fetched effects are held and replayed,
+  then reconciled, once it is up, as after a crash. `/readyz` doesn't wait for it. On a reload or an overlay the new
+  configuration fails to start: the agent falls back to the previous one and reports the failure. A configuration the
+  plugin refused (one of these checks failed, or `Configure` or `ValidateAction` answered `InvalidArgument`) is reported
   `invalid-config` with the plugin's error: an overlay is `rejected` and not tried again until it or the file changes,
   a file edit is `failed` and retried with a backoff. Any other failure to start (the plugin didn't launch or answered
   another error) is `failed`/`internal` and retried with a backoff.
@@ -406,7 +412,8 @@ What the agent does with them:
   `applied` block; keys of maps such as evidence labels, params and refs are data, matched exactly), or with an exact
   duplicate key anywhere, 401 bad signature or timestamp, 421 for a body that doesn't name this agent in `agent-id`
   (`wrong-recipient`, below), 503 while starting without keys or before a registration has named the agent
-  (`no-agent-id`), before the plugin has started, while it restarts after a crash or a failed ping, while shutting
+  (`no-agent-id`), before the plugin has started, while it waits to be configured or restarts after a crash or a
+  failed ping, while shutting
   down, or when a body doesn't arrive in time (`body-timeout`, below); 400 for a
   `ccf-effector-protocol` other than 1 (`unsupported-protocol`) or a body that can't be read or parsed
   (`unreadable-body`, `malformed-body`), 413 for a body over 10 MiB, 422 for an unknown event `type`, and 200
