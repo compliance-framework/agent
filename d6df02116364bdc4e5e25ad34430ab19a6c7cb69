@@ -1,0 +1,3 @@
+lisa-design:
+- K1: TestRuntime_FetchDeadlines runs at scale 300 (400ms page deadline) with 14 pages of 80ms: 320ms margin per page, and the 1.12s total always beats the old single deadline (1s at this scale), so the "outlasted" assertion can't flake either way.
+- K2: the recipient-before-dedup check is pinned by its own test (TestReceiver_RecipientIsCheckedBeforeTheDedup), mutation-checked: moving the check below Seen(id) fails only that test.
