@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -71,6 +72,38 @@ func TestLoadBase_EffectorPlugin(t *testing.T) {
 	}
 	if got := rt.effectorPlugins(); len(got) != 1 || got["slack"] == nil {
 		t.Fatalf("effectorPlugins = %v", got)
+	}
+}
+
+// TestResolveEnv_EffectorPluginConfigHasNoLeniency: an unset variable that an effector
+// plugin's config file references fails with env-missing, as in action config, instead of
+// reaching the plugin as a literal credential. A collector plugin with the same keeps the
+// R60 warning, and its value reaches it unchanged.
+func TestResolveEnv_EffectorPluginConfigHasNoLeniency(t *testing.T) {
+	unset := func(string) (string, bool) { return "", false }
+	withEffector := strings.NewReplacer(
+		"    schedule: \"0 * * * *\"\n", "    schedule: \"0 * * * *\"\n    config:\n      token: ${env:CCF_TEST_UNSET}\n",
+		"      bot_token: ${env:CCF_TEST_SLACK_TOKEN}", "      bot_token: ${env:CCF_TEST_UNSET}",
+		"          channel_token: ${env:CCF_TEST_SLACK_TOKEN}\n", "",
+	).Replace(effectorConfig)
+	base := mustLoadBase(t, "yaml", withEffector)
+	_, _, err := resolveEnv(base.declared, base.declared, unset)
+	if !errors.Is(err, agentconfig.ErrEnvMissing) || !strings.Contains(err.Error(), "/plugins/slack/config/bot_token") {
+		t.Fatalf("effector plugin config: err = %v, want env-missing at /plugins/slack/config/bot_token", err)
+	}
+
+	// Without the effector plugin's reference, the collector's unset variable is a warning.
+	collectorOnly := strings.Replace(withEffector, "      bot_token: ${env:CCF_TEST_UNSET}", "      bot_token: xoxb-1", 1)
+	base = mustLoadBase(t, "yaml", collectorOnly)
+	resolved, warnings, err := resolveEnv(base.declared, base.declared, unset)
+	if err != nil {
+		t.Fatalf("collector plugin config: %v", err)
+	}
+	if len(warnings) != 1 || warnings[0].Path != "/plugins/collector/config/token" || warnings[0].Code != agentconfig.FieldCodeEnvMissing {
+		t.Fatalf("warnings = %+v, want one env-missing warning for the collector", warnings)
+	}
+	if got := resolved.Plugins["collector"].Config["token"]; got != "${env:CCF_TEST_UNSET}" {
+		t.Fatalf("collector token = %q, want the literal unchanged", got)
 	}
 }
 

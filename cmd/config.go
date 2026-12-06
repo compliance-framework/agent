@@ -363,6 +363,9 @@ func touchedByOverlay(ptr string, touched []string) bool {
 // base's (file) value at the same pointer, the value is passed to the plugin unchanged, as on
 // main, and a warning is returned. An unset variable the overlay introduced still fails with
 // agentconfig.ErrEnvMissing; forbidden names always fail with agentconfig.ErrEnvForbidden.
+// Effector plugins get no leniency: an unset variable in their config fails with
+// agentconfig.ErrEnvMissing, file or overlay, as it does in action config, instead of
+// reaching the plugin as a literal credential.
 func resolveEnv(declared, base agentconfig.Config, lookup func(string) (string, bool)) (agentconfig.Config, []agentconfig.FieldError, error) {
 	type literal struct{ plugin, key, value string }
 	var keep []literal
@@ -371,7 +374,7 @@ func resolveEnv(declared, base agentconfig.Config, lookup func(string) (string, 
 	copied := map[string]bool{} // plugins whose Config was copied into work
 	for _, name := range slices.Sorted(maps.Keys(declared.Plugins)) {
 		p := declared.Plugins[name]
-		if p == nil {
+		if p == nil || p.IsEffector() {
 			continue
 		}
 		for _, key := range slices.Sorted(maps.Keys(p.Config)) {
