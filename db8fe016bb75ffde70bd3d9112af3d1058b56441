@@ -7,3 +7,8 @@ lisa-design:
 - K4: a given-up generation is left out of entriesFor (replay, Reconcile, ListEffects) as well as execFor.
 - K5: Deregister goes through the registration worker (last-writer-wins, one at a time) and makes every later registration empty until the next start, so a retrying older body can't land after it.
 - K6: the leniency skip uses the merged declared config's IsEffector; disabled effector plugins fail too, as their action config already does.
+
+lisa-selfreview:
+Self-review pass 1 (PR B, db8fe01): no blocker/must-fix/should-fix. Deferred:
+- nit (CORE-STYLE-001) internal/effector/queue.go queue doc comment: "A task exclusive reports true for holds it for writing" is garbled; should read "A task for which exclusive reports true holds it for writing instead". Not fixed to keep one commit per item.
+- Question (K6): env-missing for an overlay stays failed/env-missing (backed off), as for action config; the spec's "a refused overlay is rejected" would need a reason/status change. Listed in the PR body.
