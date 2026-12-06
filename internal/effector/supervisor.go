@@ -73,6 +73,10 @@ type Supervisor struct {
 
 	mu      sync.Mutex
 	plugins map[string]*supervised
+	// stops counts, per plugin, the times Stop stopped it: a configuration change's restart,
+	// its removal, or Shutdown. A process that went while the count stayed the same crashed
+	// (or hung, and the watcher killed it).
+	stops map[string]uint64
 }
 
 func (s *Supervisor) logger() hclog.Logger {
@@ -566,6 +570,12 @@ func (s *Supervisor) Stop(name string) {
 	s.mu.Lock()
 	sp := s.plugins[name]
 	delete(s.plugins, name)
+	if sp != nil {
+		if s.stops == nil {
+			s.stops = map[string]uint64{}
+		}
+		s.stops[name]++ // before the kill, so a call it ends sees it
+	}
 	s.mu.Unlock()
 	if sp == nil {
 		return
@@ -580,6 +590,15 @@ func (s *Supervisor) Stop(name string) {
 	if proc != nil {
 		proc.Kill()
 	}
+}
+
+// Stops returns how many times Stop has stopped the plugin. A call that saw its process go
+// (Gone) while the count didn't change was ended by a crash, not by the agent: a caller reads
+// it before the call and compares after.
+func (s *Supervisor) Stops(name string) uint64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stops[name]
 }
 
 // Names returns the supervised plugins.

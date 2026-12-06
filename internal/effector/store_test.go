@@ -37,6 +37,31 @@ func TestStore_OfferKeepsTheNewestGeneration(t *testing.T) {
 	assert.Len(t, s.Filter(nil), 2)
 }
 
+// TestStore_CrashCountsAreBounded: a crash count is kept only for an effect's held
+// generation: a call that returns resets it, and it goes when a newer generation is stored,
+// the effect is dropped, or a fetch replaces it with another generation or without it.
+func TestStore_CrashCountsAreBounded(t *testing.T) {
+	s := NewStore()
+	s.Offer(effectDoc("a", 1, "activated", "active", "x:y"))
+	assert.Zero(t, s.CallCrashed("a", 2), "not the held generation")
+	assert.Zero(t, s.CallCrashed("b", 1), "not held")
+	assert.Equal(t, 1, s.CallCrashed("a", 1))
+	assert.Equal(t, 2, s.CallCrashed("a", 1))
+	s.CallReturned("a", 1)
+	assert.Zero(t, s.Crashes("a", 1), "a call that returns resets it")
+	s.CallCrashed("a", 1)
+	s.Offer(effectDoc("a", 2, "updated", "active", "x:y"))
+	assert.Zero(t, s.Crashes("a", 1))
+	s.CallCrashed("a", 2)
+	s.Remove("a", 2)
+	s.Offer(effectDoc("c", 1, "activated", "active", "x:y"))
+	s.Offer(effectDoc("d", 1, "activated", "active", "x:y"))
+	s.CallCrashed("c", 1)
+	s.CallCrashed("d", 1)
+	s.Replace([]*Entry{effectDoc("c", 2, "updated", "active", "x:y")}, s.Mark())
+	assert.Empty(t, s.crashes, "dropped, replaced by another generation, or no longer fetched")
+}
+
 func TestStore_ReplaceKeepsRacingDeliveries(t *testing.T) {
 	s := NewStore()
 	s.Offer(effectDoc("a", 1, "activated", "active", "x:y"))

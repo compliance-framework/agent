@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -269,6 +270,183 @@ func TestRuntime_CallOnGoneProcessIsNotReported(t *testing.T) {
 	waitUntil(t, "replayed after the restart", func() bool { return countPrefix(rep.Reports(), "ev:7:applied:posted") == 1 })
 	assert.Equal(t, []string{"ev:7:applied:posted"}, rep.Reports())
 	assert.Equal(t, 2, l.Launches())
+}
+
+// crashTestRuntime starts a runtime over l whose watcher only restarts the plugin when a call
+// or a delivery finds its process gone (its interval is an hour), reporting to rep.
+func crashTestRuntime(t *testing.T, l *fakeLauncher, rep Reporter) *Runtime {
+	t.Helper()
+	r := New(Options{
+		Launcher:               l,
+		Reporter:               rep,
+		RetryBase:              20 * time.Millisecond,
+		RetryMax:               40 * time.Millisecond,
+		RestartBase:            10 * time.Millisecond,
+		CheckInterval:          time.Hour,
+		PingTimeout:            50 * time.Millisecond,
+		DrainTimeoutOverride:   50 * time.Millisecond,
+		SkipListenerForTests:   true,
+		DisableReconcileTimers: true,
+	})
+	require.NoError(t, r.Apply(t.Context(), testConfig(t)))
+	t.Cleanup(func() { r.Shutdown(context.Background()) })
+	waitUntil(t, "ready", r.Ready)
+	return r
+}
+
+// reconciledAfter waits for a Reconcile call after the first n calls (a restart's replay
+// ends with one, once the effects it queued are done) and returns it.
+func reconciledAfter(t *testing.T, p *fakePlugin, n int) string {
+	t.Helper()
+	var got string
+	waitUntil(t, "a Reconcile after the replay", func() bool {
+		calls := p.Calls()
+		for _, c := range calls[min(n, len(calls)):] {
+			if strings.HasPrefix(c, "Reconcile:") {
+				got = c
+				return true
+			}
+		}
+		return false
+	})
+	return got
+}
+
+// TestRuntime_EffectThatKeepsCrashingThePluginIsReportedFailed: an effect whose Apply kills
+// the plugin process every time is delivered again (retry, restart replay) until the process
+// has crashed during 3 calls for its generation. Then it is reported failed once, with a
+// fixed message, and the plugin isn't called for that generation again: no retry, and a
+// restart's replay and Reconcile leave it out. The other effects keep working, and a new
+// generation of it is called.
+func TestRuntime_EffectThatKeepsCrashingThePluginIsReportedFailed(t *testing.T) {
+	l := &fakeLauncher{distinct: true}
+	p := &fakePlugin{apply: func(_ context.Context, doc map[string]any) (*proto.Result, error) {
+		if doc["id"] == "poison" && doc["generation"] == float64(1) {
+			l.lastProc().Kill() // the process dies under the call
+			return nil, status.Error(codes.Unavailable, "error reading from server: EOF")
+		}
+		return &proto.Result{Status: ef.StatusApplied, Message: "posted"}, nil
+	}}
+	l.plugin = p
+	rep := &recordingReporter{}
+	r := crashTestRuntime(t, l, rep)
+
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("ok", 1, "activated", "active", "slack-channel:#platform-b")).Status)
+	waitUntil(t, "ok applied", func() bool { return countPrefix(rep.Reports(), "ok:1:applied") == 1 })
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("poison", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "poison reported failed", func() bool {
+		return countPrefix(rep.Reports(), "poison:1:failed:the effector plugin exited during the call 3 times") == 1
+	})
+	assert.Equal(t, 3, countPrefix(p.Calls(), "Apply:poison:1"))
+
+	// The replay after the third crash, then one after a crash outside any call: each calls
+	// ok again, not poison, and reconciles ok alone.
+	third := slices.Index(p.Calls(), "Apply:poison:1") // the first; find the third
+	for range 2 {
+		third += 1 + slices.Index(p.Calls()[third+1:], "Apply:poison:1")
+	}
+	assert.Equal(t, "Reconcile:1", reconciledAfter(t, p, third))
+	n := len(p.Calls())
+	l.lastProc().Kill()
+	_, _ = r.sup.Client("slack") // finds it gone and wakes the watcher
+	assert.Equal(t, "Reconcile:1", reconciledAfter(t, p, n))
+	assert.Contains(t, p.Calls()[n:], "Apply:ok:1", "the replay ran")
+	assert.Equal(t, 3, countPrefix(p.Calls(), "Apply:poison:1"), "not called again for that generation")
+	assert.Equal(t, 1, countPrefix(rep.Reports(), "poison:1:failed"), "reported failed once")
+
+	// Other effects keep working; a new generation is called.
+	waitUntil(t, "the plugin back", func() bool { return r.sup.Ready("slack") })
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("ok2", 1, "activated", "active", "slack-channel:#platform-c")).Status)
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("poison", 2, "updated", "active", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "ok2 and the new generation applied", func() bool {
+		return countPrefix(rep.Reports(), "ok2:1:applied") == 1 && countPrefix(rep.Reports(), "poison:2:applied") == 1
+	})
+	assert.Zero(t, r.store.Crashes("poison", 1), "the count went with the generation")
+}
+
+// TestRuntime_ACallInFlightDuringAnotherEffectsCrashIsCleared: every call in flight when
+// the process crashes counts the crash (the agent can't tell which one caused it), but an
+// effect with a crash counted runs alone next. A bystander in flight when another effect
+// crashed the process is applied on its own call; only the effect that crashes the process
+// by itself is reported failed.
+func TestRuntime_ACallInFlightDuringAnotherEffectsCrashIsCleared(t *testing.T) {
+	l := &fakeLauncher{distinct: true}
+	var bystanders atomic.Int32 // bystander calls in flight
+	l.plugin = &fakePlugin{apply: func(_ context.Context, doc map[string]any) (*proto.Result, error) {
+		proc := l.lastProc()
+		if doc["id"] == "poison" {
+			// Crash once the bystander's call is in flight, or after a while when it runs alone.
+			for deadline := time.Now().Add(100 * time.Millisecond); bystanders.Load() == 0 && time.Now().Before(deadline); {
+				time.Sleep(time.Millisecond)
+			}
+			proc.Kill()
+			return nil, status.Error(codes.Unavailable, "error reading from server: EOF")
+		}
+		bystanders.Add(1)
+		defer bystanders.Add(-1)
+		for deadline := time.Now().Add(200 * time.Millisecond); !proc.Exited() && time.Now().Before(deadline); {
+			time.Sleep(time.Millisecond)
+		}
+		if proc.Exited() {
+			return nil, status.Error(codes.Unavailable, "error reading from server: EOF")
+		}
+		return &proto.Result{Status: ef.StatusApplied, Message: "posted"}, nil
+	}}
+	rep := &recordingReporter{}
+	r := crashTestRuntime(t, l, rep)
+
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("bystander", 1, "activated", "active", "slack-channel:#platform-b")).Status)
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("poison", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	waitUntil(t, "poison failed and the bystander applied", func() bool {
+		// The bystander is applied again by each restart's replay.
+		return countPrefix(rep.Reports(), "poison:1:failed") == 1 && countPrefix(rep.Reports(), "bystander:1:applied") > 0
+	})
+	assert.Zero(t, countPrefix(rep.Reports(), "bystander:1:failed"), "reports = %v", rep.Reports())
+	assert.Zero(t, r.store.Crashes("bystander", 1), "its call returned: the count is reset")
+}
+
+// TestRuntime_RestartForAConfigChangeIsNotACrash: a call killed by a configuration change's
+// restart (its drain timed out) isn't counted against its effect: after more such kills
+// than maxCallCrashes, the effect is still delivered again and applied, never reported
+// failed.
+func TestRuntime_RestartForAConfigChangeIsNotACrash(t *testing.T) {
+	l := &fakeLauncher{distinct: true}
+	var released atomic.Bool
+	started := make(chan struct{}, 8)
+	l.plugin = &fakePlugin{apply: func(context.Context, map[string]any) (*proto.Result, error) {
+		proc := l.lastProc() // the process this call runs on
+		started <- struct{}{}
+		for !proc.Exited() && !released.Load() {
+			time.Sleep(time.Millisecond)
+		}
+		if proc.Exited() {
+			return nil, status.Error(codes.Unavailable, "error reading from server: EOF")
+		}
+		return &proto.Result{Status: ef.StatusApplied, Message: "posted"}, nil
+	}}
+	rep := &recordingReporter{}
+	r := crashTestRuntime(t, l, rep)
+	waitStarted := func() {
+		t.Helper()
+		select {
+		case <-started:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the call didn't start")
+		}
+	}
+
+	require.Equal(t, http.StatusAccepted, r.Accept(effectDoc("slow", 1, "activated", "active", "slack-channel:#platform-a")).Status)
+	for i := range maxCallCrashes + 1 {
+		waitStarted()
+		cfg := testConfig(t)
+		cfg.Plugins["slack"].Config = map[string]string{"token": fmt.Sprintf("t%d", i+2)}
+		require.NoError(t, r.Apply(t.Context(), cfg)) // the drain times out and the restart kills the call
+	}
+	waitStarted()
+	assert.Zero(t, r.store.Crashes("slow", 1), "a kill by the agent isn't a crash")
+	released.Store(true)
+	waitUntil(t, "slow applied", func() bool { return countPrefix(rep.Reports(), "slow:1:applied") == 1 })
+	assert.Zero(t, countPrefix(rep.Reports(), "slow:1:failed"), "reports = %v", rep.Reports())
 }
 
 // TestNormalizeResult_UnavailableHidesTransportText: an Unavailable error's text (gRPC's

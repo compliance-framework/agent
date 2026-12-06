@@ -295,6 +295,7 @@ func (r *Runtime) startPlugin(ctx context.Context, spec *PluginSpec, atStartup b
 	if r.opts.RetryMax > 0 {
 		rt.q.retryMax = r.opts.RetryMax
 	}
+	rt.q.exclusive = r.suspect
 	rt.q.Hold()
 	r.pmu.Lock()
 	r.plugins[spec.Name] = rt

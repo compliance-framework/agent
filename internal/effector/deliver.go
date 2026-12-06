@@ -3,6 +3,7 @@ package effector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"time"
 
@@ -35,15 +36,46 @@ func (r *Runtime) effectRequest(a *ActionSpec, e *Entry) (*proto.EffectRequest, 
 	return effectRequest(a, e, onClear(a, manifest), paramsSchema(manifest, a.Effect))
 }
 
+// maxCallCrashes is how many consecutive calls for an effect's generation may end with the
+// plugin process crashing before the agent reports the effect failed and stops calling the
+// plugin for that generation: an effect that kills its plugin every time would otherwise be
+// delivered again forever, by the retry and by the restart's replay, with nothing reported.
+const maxCallCrashes = 3
+
+// crashedMessage is the status message of an effect given up on after maxCallCrashes. It is
+// fixed: no transport or error text reaches a status message.
+var crashedMessage = fmt.Sprintf("the effector plugin exited during the call %d times", maxCallCrashes)
+
+// givenUp reports whether e's generation was given up on after maxCallCrashes: the plugin
+// isn't called for it again (execFor, entriesFor).
+func (r *Runtime) givenUp(e *Entry) bool {
+	return r.store.Crashes(e.ID(), e.Generation()) >= maxCallCrashes
+}
+
+// suspect reports whether the plugin process crashed during a call for t's generation: its
+// next call runs alone (queue.exclusive). Every call in flight when the process went counts
+// the crash, as the agent can't tell which one caused it; running a suspect alone pins the
+// next crash on it, and clears an effect that was only in flight (its call returns, which
+// resets its count), so only an effect that crashes the process by itself reaches
+// maxCallCrashes.
+func (r *Runtime) suspect(t Task) bool {
+	return r.store.Crashes(t.EffectID, t.Generation) > 0
+}
+
 // execFor returns the queue's exec function for a plugin: call Apply or Clear for the
 // task's generation and report the result. A failed state effect is retried, and so is a
-// call whose plugin process was gone (not reported).
+// call whose plugin process was gone (not reported), until the process has crashed during
+// maxCallCrashes consecutive calls for the generation: then it is reported failed and not
+// called again.
 func (r *Runtime) execFor(plugin string) ExecFunc {
 	return func(ctx context.Context, t Task) (retry bool) {
 		defer recoverPanic(r.logger, "effect call", nil) // not retried
 		e, ok := r.store.Get(t.EffectID)
 		if !ok || e.Generation() != t.Generation {
 			return false // dropped, or a newer generation is queued
+		}
+		if r.givenUp(e) {
+			return false // reported failed after crashes: the plugin isn't called for it again
 		}
 		a, rt, ok := r.pluginOf(e.Action())
 		if !ok {
@@ -63,6 +95,7 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 			r.report(e, failedResult(refusedMessage(reason)))
 			return false
 		}
+		stops := r.sup.Stops(plugin)
 		client, err := r.sup.Client(plugin)
 		if err != nil {
 			// The plugin is restarting: the restart replays every effect it holds.
@@ -82,14 +115,26 @@ func (r *Runtime) execFor(plugin string) ExecFunc {
 		}
 		res, err := callEffect(ctx, client, rt.spec.Load(), e, req, r.metrics)
 		if r.sup.Gone(plugin, client, err) {
-			// The process died under the call (a crash, or a kill by a restart): the call
-			// says nothing about the effect, so nothing is reported. The restart's replay
-			// delivers it again, and so does the retry when the process was replaced
-			// without a replay (a configuration change).
-			r.logger.Warn("Effector plugin process gone during a call; the effect is delivered again once it is back",
-				"plugin", plugin, "effect", e.ID(), "generation", e.Generation())
-			return true
+			// The process died under the call: the call says nothing about the effect, so
+			// nothing is reported. The restart's replay delivers it again, and so does the
+			// retry when the process was replaced without a replay (a configuration change).
+			log := r.logger.With("plugin", plugin, "effect", e.ID(), "generation", e.Generation())
+			if r.sup.Stops(plugin) != stops {
+				// The agent stopped it (a configuration change's restart, the plugin's
+				// removal, Shutdown): not a crash, so not counted against the effect.
+				log.Warn("Effector plugin stopped during a call; the effect is delivered again once it is back")
+				return true
+			}
+			if n := r.store.CallCrashed(e.ID(), e.Generation()); n < maxCallCrashes {
+				log.Warn("Effector plugin process gone during a call; the effect is delivered again once it is back", "crashes", n)
+				return true
+			}
+			log.Error("Effector plugin process exited during every call for this generation; reporting it failed and not calling the plugin for it again",
+				"crashes", maxCallCrashes)
+			r.report(e, failedResult(crashedMessage))
+			return false
 		}
+		r.store.CallReturned(e.ID(), e.Generation())
 		if err == nil {
 			r.produced(e, res) // a result the plugin returned, not the agent's for an error
 		}
@@ -178,10 +223,12 @@ func isFinal(e *Entry, statusValue string) bool {
 }
 
 // entriesFor returns the held effects for plugin's actions in reg whose target the config
-// allows (checkTarget). Refused ones stay held (a configuration change may allow them) but
-// are never passed to the plugin. Callers look the entries' actions up in the same reg: a
-// configuration change can swap the runtime's registry at any time, and an action added
-// between two loads would have no spec in the first.
+// allows (checkTarget) and that weren't given up on after crashes (givenUp). Refused ones
+// stay held (a configuration change may allow them) but are never passed to the plugin, and
+// neither is a generation given up on: replays, Reconcile and ListEffects leave it out.
+// Callers look the entries' actions up in the same reg: a configuration change can swap the
+// runtime's registry at any time, and an action added between two loads would have no spec
+// in the first.
 func (r *Runtime) entriesFor(reg *Registry, plugin string) []*Entry {
 	held := r.store.Filter(func(e *Entry) bool {
 		a, ok := reg.Action(e.Action())
@@ -189,6 +236,6 @@ func (r *Runtime) entriesFor(reg *Registry, plugin string) []*Entry {
 	})
 	return slices.DeleteFunc(held, func(e *Entry) bool {
 		a, _ := reg.Action(e.Action())
-		return r.checkTarget(a, e) != ""
+		return r.checkTarget(a, e) != "" || r.givenUp(e)
 	})
 }

@@ -264,6 +264,16 @@ type Store struct {
 	// report that carried them notwithstanding, since it may have built a document before it
 	// did, and sent with each of its reports (WithLocal).
 	local map[string]*localRecord
+	// crashes counts, per effect, the consecutive calls for its held generation during which
+	// the plugin process crashed (CallCrashed). An entry goes when a call for it returns, a
+	// newer generation is stored, or the effect is dropped.
+	crashes map[string]callCrashes
+}
+
+// callCrashes is an effect's crash count for one generation.
+type callCrashes struct {
+	gen int64
+	n   int
 }
 
 // localRecord is an effect's local record: the refs and links the plugin returned. A
@@ -283,7 +293,7 @@ type droppedGen struct {
 
 // NewStore returns an empty store.
 func NewStore() *Store {
-	return &Store{entries: map[string]*Entry{}, dropped: map[string]droppedGen{}, local: map[string]*localRecord{}}
+	return &Store{entries: map[string]*Entry{}, dropped: map[string]droppedGen{}, local: map[string]*localRecord{}, crashes: map[string]callCrashes{}}
 }
 
 func (s *Store) now() time.Time {
@@ -351,6 +361,7 @@ func (s *Store) Offer(e *Entry) Offer {
 	s.seq++
 	e.seq = s.seq
 	s.entries[e.ID()] = e
+	delete(s.crashes, e.ID()) // a newer generation starts with none
 	return OfferStored
 }
 
@@ -379,6 +390,7 @@ func (s *Store) Remove(id string, gen int64) {
 	if e, ok := s.entries[id]; ok && e.Generation() == gen {
 		delete(s.entries, id)
 		delete(s.local, id)
+		delete(s.crashes, id)
 		s.pruneLocked()
 		if d, ok := s.dropped[id]; !ok || d.gen <= gen {
 			s.seq++
@@ -592,7 +604,49 @@ func (s *Store) Replace(fetched []*Entry, mark uint64) {
 			delete(s.local, id)
 		}
 	}
+	for id, c := range s.crashes {
+		if e, ok := next[id]; !ok || e.Generation() != c.gen {
+			delete(s.crashes, id)
+		}
+	}
 	s.entries = next
+}
+
+// CallCrashed counts a crash of the plugin process during a call for id's generation gen and
+// returns the consecutive crashes counted for it. Only the held generation is counted (0
+// otherwise).
+func (s *Store) CallCrashed(id string, gen int64) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.entries[id]; !ok || e.Generation() != gen {
+		return 0
+	}
+	c := s.crashes[id]
+	if c.gen != gen {
+		c = callCrashes{gen: gen}
+	}
+	c.n++
+	s.crashes[id] = c
+	return c.n
+}
+
+// CallReturned resets the crash count of id's generation gen: a call for it returned.
+func (s *Store) CallReturned(id string, gen int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if c, ok := s.crashes[id]; ok && c.gen == gen {
+		delete(s.crashes, id)
+	}
+}
+
+// Crashes returns the consecutive crashes counted for id's generation gen.
+func (s *Store) Crashes(id string, gen int64) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if c, ok := s.crashes[id]; ok && c.gen == gen {
+		return c.n
+	}
+	return 0
 }
 
 // Filter returns the held entries for which keep returns true (all with a nil keep),

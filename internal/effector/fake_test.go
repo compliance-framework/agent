@@ -164,10 +164,13 @@ func (p *fakeProc) Ping() error {
 func (p *fakeProc) Kill() { p.exited.Store(true) }
 
 // fakeLauncher launches fakePlugins; every launch shares plugin (a new process of the same
-// plugin binary), or byName's plugin for the spec's name.
+// plugin binary), or byName's plugin for the spec's name. With distinct, each launch's
+// client is a distinct Plugin over it, as GoPluginLauncher's are, so Supervisor.Gone tells a
+// call on a replaced process from one on the current process.
 type fakeLauncher struct {
 	plugin   *fakePlugin
 	byName   map[string]*fakePlugin
+	distinct bool
 	mu       sync.Mutex
 	procs    []*fakeProc
 	launches int
@@ -190,11 +193,18 @@ func (l *fakeLauncher) Launch(_ context.Context, spec *PluginSpec, _ hclog.Logge
 	l.launches++
 	p := &fakeProc{}
 	l.procs = append(l.procs, p)
-	if plugin, ok := l.byName[spec.Name]; ok {
-		return plugin, p, nil
+	plugin, ok := l.byName[spec.Name]
+	if !ok {
+		plugin = l.plugin
 	}
-	return l.plugin, p, nil
+	if l.distinct {
+		return &launchedPlugin{plugin}, p, nil
+	}
+	return plugin, p, nil
 }
+
+// launchedPlugin is one launch's client of a shared fakePlugin (fakeLauncher.distinct).
+type launchedPlugin struct{ *fakePlugin }
 
 func (l *fakeLauncher) lastProc() *fakeProc {
 	l.mu.Lock()

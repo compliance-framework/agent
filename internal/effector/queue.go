@@ -30,12 +30,17 @@ type ExecFunc func(ctx context.Context, t Task) (retry bool)
 //   - failed calls are retried with exponential backoff until they succeed or a newer
 //     generation replaces them;
 //   - calls hold gate for reading, so Reconcile (which takes it for writing) never runs
-//     while calls for the plugin are in flight, and vice versa.
+//     while calls for the plugin are in flight, and vice versa. A task exclusive reports
+//     true for holds it for writing: its call runs alone.
 type queue struct {
 	exec      ExecFunc
 	gate      *sync.RWMutex
 	retryBase time.Duration
 	retryMax  time.Duration
+	// exclusive, when set, reports whether a task's call must run with no other call for the
+	// plugin in flight (an effect the plugin process crashed under: Runtime.suspect). Set it
+	// before the queue is released.
+	exclusive func(Task) bool
 
 	mu      sync.Mutex
 	ctx     context.Context
@@ -168,9 +173,16 @@ func (q *queue) dispatchLocked() {
 }
 
 func (q *queue) work(s *slot, t Task) {
-	q.gate.RLock()
-	retry := q.exec(q.ctx, t)
-	q.gate.RUnlock()
+	var retry bool
+	if q.exclusive != nil && q.exclusive(t) {
+		q.gate.Lock()
+		retry = q.exec(q.ctx, t)
+		q.gate.Unlock()
+	} else {
+		q.gate.RLock()
+		retry = q.exec(q.ctx, t)
+		q.gate.RUnlock()
+	}
 
 	q.mu.Lock()
 	defer q.mu.Unlock()
