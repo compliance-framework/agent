@@ -305,6 +305,43 @@ func TestReceiver_DeliveriesForAnotherAgentAreRefused(t *testing.T) {
 	assert.Contains(t, answer, `"error":"no-agent-id"`)
 }
 
+// TestReceiver_RecipientIsCheckedBeforeTheDedup: a delivery for another agent that reuses
+// the webhook-id of one this agent accepted is answered 421 wrong-recipient, not 200
+// duplicate. The recipient check comes before the webhook-id dedup, so a replayed id can't
+// make a misdirected delivery look delivered.
+func TestReceiver_RecipientIsCheckedBeforeTheDedup(t *testing.T) {
+	d := &fakeDeliveries{}
+	v := &Verifier{}
+	srv := httptest.NewServer((&Receiver{Deliveries: d, Verifier: v}).Handler())
+	defer srv.Close()
+	s := newTestSigner(t)
+	require.NoError(t, v.SetKeys([]sdktypes.DeliveryKey{s.key("k1")}))
+	now := time.Now().Unix()
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(effectDoc("e1", 1, "activated", "active", "slack-channel:#platform-a").Doc, &doc))
+	do := func(req *http.Request) (int, string) {
+		t.Helper()
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(b)
+	}
+
+	for _, typ := range []string{sdktypes.EffectEventApply, sdktypes.EffectEventClear} {
+		id := "x-" + typ
+		code, answer := do(s.request(t, srv.URL, id, now, map[string]any{"type": typ, "agent-id": testAgentID, "effect": doc}))
+		require.Equal(t, http.StatusAccepted, code, "%s: %s", typ, answer)
+		require.True(t, v.Seen(id), "%s: the accepted delivery's webhook-id is remembered", typ)
+
+		code, answer = do(s.request(t, srv.URL, id, now, map[string]any{"type": typ, "agent-id": "0b6f1d2e-3c4a-4c1e-9a77-5d0c3b8e2f4a", "effect": doc}))
+		assert.Equal(t, http.StatusMisdirectedRequest, code, "%s: %s", typ, answer)
+		assert.Contains(t, answer, `"error":"wrong-recipient"`, typ)
+		assert.NotContains(t, answer, "duplicate", typ)
+	}
+	assert.Equal(t, []string{"e1:1", "e1:1"}, d.Accepted(), "only this agent's own deliveries reached the runtime")
+}
+
 func TestAgentIDFromAuthorization(t *testing.T) {
 	token := func(claims string) string {
 		return "eyJhbGciOiJSUzI1NiJ9." + base64.RawURLEncoding.EncodeToString([]byte(claims)) + ".c2ln"
