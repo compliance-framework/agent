@@ -67,6 +67,16 @@ type effectorAPI struct {
 	heartbeat  map[string]any
 	// registrations is every registration, in order: its path and body.
 	registrations []effectorRegistration
+	// emptyRegistration, when set (onEmptyRegistration), gets each registration without
+	// actions (Deregister's) before it is accepted, outside mu: it may hold the request, or
+	// answer it itself (true).
+	emptyRegistration func(w http.ResponseWriter, r *http.Request) bool
+}
+
+func (f *effectorAPI) onEmptyRegistration(h func(w http.ResponseWriter, r *http.Request) bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.emptyRegistration = h
 }
 
 type effectorRegistration struct {
@@ -106,6 +116,15 @@ func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			f.registered = body
 			f.registrations = append(f.registrations, effectorRegistration{r.URL.Path, body})
+			if actions, _ := body["actions"].([]any); len(actions) == 0 && f.emptyRegistration != nil {
+				h := f.emptyRegistration
+				f.mu.Unlock()
+				answered := h(w, r)
+				f.mu.Lock()
+				if answered {
+					return
+				}
+			}
 			_, _ = w.Write([]byte(`{"data":{"revision":7,"delivery-keys":[` + key + `]}}`))
 		case r.URL.Path == "/api/agent/effects":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": append([]map[string]any{}, f.effects...), "meta": map[string]any{}})
@@ -379,6 +398,83 @@ func TestApplyEffectors_RemovingTheLastPluginDeregisters(t *testing.T) {
 	if got := len(api.Registrations()); got != n {
 		t.Fatalf("a stopping agent sent %d registrations", got-n)
 	}
+}
+
+// TestApplyEffectors_DeregisterThatNeverReturnsIsBounded: an API that never answers the
+// registration without actions holds Deregister only for effectorDeregisterTimeout; the
+// runtime is shut down after it.
+func TestApplyEffectors_DeregisterThatNeverReturnsIsBounded(t *testing.T) {
+	ar, _ := removeEffectorPluginsAgainst(t, func(w http.ResponseWriter, r *http.Request, release <-chan struct{}) bool {
+		select {
+		case <-r.Context().Done():
+		case <-release:
+		}
+		return false
+	})
+	if ar.effectorRuntime().Running() {
+		t.Fatal("the effector runtime is still running after the registration without actions timed out")
+	}
+}
+
+// TestApplyEffectors_DeregisterErrorStillShutsDown: when the API refuses the registration
+// without actions, Deregister fails, a warning is logged, and the runtime is shut down.
+func TestApplyEffectors_DeregisterErrorStillShutsDown(t *testing.T) {
+	ar, logs := removeEffectorPluginsAgainst(t, func(w http.ResponseWriter, _ *http.Request, _ <-chan struct{}) bool {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	})
+	if ar.effectorRuntime().Running() {
+		t.Fatal("the effector runtime is still running after Deregister failed")
+	}
+	if !strings.Contains(logs, "[WARN]") || !strings.Contains(logs, "Could not register the instance without actions") {
+		t.Fatalf("logs = %q, want a warning that the registration without actions failed", logs)
+	}
+}
+
+// removeEffectorPluginsAgainst starts an agent with one effector plugin against an API that
+// passes each registration without actions to answer (effectorAPI.emptyRegistration) until
+// release is closed, then applies a configuration without effector plugins, with
+// effectorDeregisterTimeout at 200ms. It returns the agent and what it logged at warn and
+// above. applyEffectors gets 5s: past that the test fails, after closing release so the
+// API accepts the registration and applyEffectors can return.
+func removeEffectorPluginsAgainst(t *testing.T, answer func(w http.ResponseWriter, r *http.Request, release <-chan struct{}) bool) (*AgentRunner, string) {
+	t.Helper()
+	old := effectorDeregisterTimeout
+	effectorDeregisterTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { effectorDeregisterTimeout = old })
+	api := newEffectorAPI(t)
+	release := make(chan struct{})
+	stop := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(stop) // runs before api.Close, which waits for a held request
+	api.onEmptyRegistration(func(w http.ResponseWriter, r *http.Request) bool {
+		select {
+		case <-release:
+			return false
+		default:
+			return answer(w, r, release)
+		}
+	})
+	ar := startEffectorAgent(t, effectorAgentConfig(t, api, buildFakeEffector(t), nil))
+	var logs bytes.Buffer
+	ar.stateMu.Lock()
+	ar.logger = hclog.New(&hclog.LoggerOptions{Output: &logs, Level: hclog.Warn})
+	ar.stateMu.Unlock()
+
+	collectorOnly := &agentConfig{Daemon: true, Plugins: map[string]*agentPlugin{"collector": {Source: "./c"}}}
+	done := make(chan error, 1)
+	go func() { done <- ar.applyEffectors(context.Background(), collectorOnly) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		stop()
+		err := <-done
+		t.Fatalf("applyEffectors still waited for the registration without actions after 5s (effectorDeregisterTimeout is %s); it returned %v once the API accepted it",
+			effectorDeregisterTimeout, err)
+	}
+	return ar, logs.String()
 }
 
 // effectorDaemon is runDaemon with a ready effector runtime, a fake signal and a collector
