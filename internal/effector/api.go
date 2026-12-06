@@ -124,7 +124,7 @@ func StatusReport(generation int64, res *proto.Result, observedAt time.Time) sdk
 }
 
 // Registration builds the registration body from the config and the plugins' manifests.
-// Action config is never sent.
+// Action config is never sent. After Deregister it has no plugins and no actions.
 func (r *Runtime) Registration() sdktypes.EffectorRegistration {
 	cfg := r.cfg.Load()
 	reg := sdktypes.EffectorRegistration{Plugins: []sdktypes.EffectorPlugin{}, Actions: []sdktypes.EffectorAction{}}
@@ -132,6 +132,9 @@ func (r *Runtime) Registration() sdktypes.EffectorRegistration {
 		return reg
 	}
 	reg.Version, reg.BaseURL = cfg.Version, cfg.PublicURL
+	if r.deregistering.Load() {
+		return reg
+	}
 	for _, name := range sortedKeys(cfg.Plugins) {
 		spec := cfg.Plugins[name]
 		if rt := r.plugin(name); rt != nil {
@@ -214,6 +217,25 @@ func nonNil(s []string) []string {
 		return []string{}
 	}
 	return slices.Clone(s)
+}
+
+// Deregister registers the instance with no actions, under the same instance ID and base
+// URL, and waits within ctx until the API has accepted it. It is for a configuration change
+// that removes the last effector plugin, before Shutdown: the API deletes the actions and
+// stops delivering to a listener that is about to close, instead of retrying each delivery
+// for a day. It goes through the registration worker, so an older body can't land after it,
+// and every registration after it is empty too, until the runtime starts again. An agent
+// that stops (SIGINT, SIGTERM) doesn't deregister: the API retries its deliveries until it
+// is back.
+func (r *Runtime) Deregister(ctx context.Context) error {
+	if !r.Running() {
+		return nil
+	}
+	r.deregistering.Store(true)
+	if !r.waitRegistered(ctx, r.requestRegistration(nil)) {
+		return fmt.Errorf("the registration without actions wasn't accepted: %w", ctx.Err())
+	}
+	return nil
 }
 
 // Revision is the registration revision the API last returned (0 before the first).

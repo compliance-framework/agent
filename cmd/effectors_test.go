@@ -65,6 +65,20 @@ type effectorAPI struct {
 	effects    []map[string]any
 	registered map[string]any
 	heartbeat  map[string]any
+	// registrations is every registration, in order: its path and body.
+	registrations []effectorRegistration
+}
+
+type effectorRegistration struct {
+	path string
+	body map[string]any
+}
+
+// Registrations returns every registration received so far.
+func (f *effectorAPI) Registrations() []effectorRegistration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.registrations)
 }
 
 func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
@@ -87,6 +101,7 @@ func newEffectorAPI(t *testing.T, effects ...map[string]any) *effectorAPI {
 			_, _ = w.Write([]byte(`{"access_token":"` + effectorAgentToken + `","token_type":"bearer","expires_in":3600}`))
 		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/effector"):
 			_ = json.NewDecoder(r.Body).Decode(&f.registered)
+			f.registrations = append(f.registrations, effectorRegistration{r.URL.Path, f.registered})
 			_, _ = w.Write([]byte(`{"data":{"revision":7,"delivery-keys":[` + key + `]}}`))
 		case r.URL.Path == "/api/agent/effects":
 			_ = json.NewEncoder(w).Encode(map[string]any{"data": append([]map[string]any{}, f.effects...), "meta": map[string]any{}})
@@ -312,6 +327,49 @@ func TestApplyEffectors_CollectorOnlyStartsNothing(t *testing.T) {
 	}
 	if ar.effectorRuntime() != nil {
 		t.Fatal("an effector runtime was created for a collector-only configuration")
+	}
+}
+
+// TestApplyEffectors_RemovingTheLastPluginDeregisters: a configuration change that leaves no
+// effector plugin registers the instance with no actions, at the same path and base URL,
+// before the runtime shuts down (the runtime's registration worker sends it, and Shutdown
+// stops the worker), so the API stops delivering to it. An agent stopping (SIGTERM) sends
+// no registration: the API retries deliveries until it is back.
+func TestApplyEffectors_RemovingTheLastPluginDeregisters(t *testing.T) {
+	bin := buildFakeEffector(t)
+	api := newEffectorAPI(t)
+	ar := startEffectorAgent(t, effectorAgentConfig(t, api, bin, nil))
+	regs := api.Registrations()
+	last := regs[len(regs)-1]
+	if actions, _ := last.body["actions"].([]any); len(actions) != 1 {
+		t.Fatalf("registration = %v, want the plugin's action", last.body)
+	}
+
+	collectorOnly := &agentConfig{Daemon: true, Plugins: map[string]*agentPlugin{"collector": {Source: "./c"}}}
+	if err := ar.applyEffectors(t.Context(), collectorOnly); err != nil {
+		t.Fatal(err)
+	}
+	if ar.effectorRuntime().Running() {
+		t.Fatal("the effector runtime is still running")
+	}
+	regs = api.Registrations()
+	empty := regs[len(regs)-1]
+	if actions, ok := empty.body["actions"].([]any); !ok || len(actions) != 0 {
+		t.Fatalf("last registration = %v, want an empty action set", empty.body)
+	}
+	if plugins, ok := empty.body["plugins"].([]any); !ok || len(plugins) != 0 {
+		t.Fatalf("last registration = %v, want no plugins", empty.body)
+	}
+	if empty.path != last.path || empty.body["base-url"] != last.body["base-url"] || empty.body["base-url"] != "https://agent.example.test" {
+		t.Fatalf("registration without actions at %s %v, want %s %v", empty.path, empty.body["base-url"], last.path, last.body["base-url"])
+	}
+
+	// An agent that stops doesn't deregister.
+	stopping := startEffectorAgent(t, effectorAgentConfig(t, api, bin, nil))
+	n := len(api.Registrations())
+	stopping.shutdownEffectors()
+	if got := len(api.Registrations()); got != n {
+		t.Fatalf("a stopping agent sent %d registrations", got-n)
 	}
 }
 

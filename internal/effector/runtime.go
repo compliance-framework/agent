@@ -128,6 +128,9 @@ type Runtime struct {
 	// holds while it waits.
 	bgMu sync.Mutex
 	bg   sync.WaitGroup
+
+	// deregistering makes every registration empty (Deregister), until the next start.
+	deregistering atomic.Bool
 }
 
 var _ Deliveries = (*Runtime)(nil)
@@ -227,6 +230,7 @@ func (r *Runtime) Apply(ctx context.Context, cfg *Config) error {
 	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.ready.Store(false) // not ready until this run's startup completes
+	r.deregistering.Store(false)
 	r.setClosing(false)
 	r.fetched.Store(false)
 	r.released.Store(false)

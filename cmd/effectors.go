@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"time"
 
 	"github.com/compliance-framework/agent/internal"
 	effectorrt "github.com/compliance-framework/agent/internal/effector"
@@ -15,6 +16,10 @@ import (
 // effectorShutdownTimeout bounds the effector shutdown on SIGINT/SIGTERM.
 var effectorShutdownTimeout = daemonCronStopTimeout
 
+// effectorDeregisterTimeout bounds the registration without actions sent when a
+// configuration change removes the last effector plugin.
+var effectorDeregisterTimeout = 10 * time.Second
+
 // effectorRuntime returns the effector runtime, or nil before the first configuration with
 // an effector plugin.
 func (ar *AgentRunner) effectorRuntime() *effectorrt.Runtime {
@@ -24,7 +29,10 @@ func (ar *AgentRunner) effectorRuntime() *effectorrt.Runtime {
 }
 
 // applyEffectors starts the effector runtime for config's effector plugins, or applies the
-// configuration to the running one. A configuration without effector plugins stops it.
+// configuration to the running one. A configuration without effector plugins stops it,
+// after registering the instance with no actions (Runtime.Deregister, bounded by
+// effectorDeregisterTimeout; a failure is logged and the runtime stops anyway), so the API
+// stops delivering to it.
 //
 // ctx bounds resolving the plugin sources only. The reconciler cancels Run's context when
 // another configuration change is pending; starting, changing or stopping the runtime gets
@@ -37,7 +45,14 @@ func (ar *AgentRunner) applyEffectors(ctx context.Context, config *agentConfig) 
 	runtimeCtx := context.WithoutCancel(ctx)
 	if len(plugins) == 0 {
 		if ar.effectors != nil && ar.effectors.Running() {
-			ar.getLogger().Info("No effector plugins enabled; stopping the effector runtime")
+			logger := ar.getLogger()
+			logger.Info("No effector plugins enabled; deregistering the effector actions and stopping the effector runtime")
+			dctx, cancel := context.WithTimeout(runtimeCtx, effectorDeregisterTimeout)
+			if err := ar.effectors.Deregister(dctx); err != nil {
+				logger.Warn("Could not register the instance without actions; the API keeps delivering to it until each delivery gives up",
+					"error", err)
+			}
+			cancel()
 			ar.effectors.Shutdown(runtimeCtx)
 		}
 		return nil
