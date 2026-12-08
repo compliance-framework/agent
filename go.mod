@@ -5,7 +5,7 @@ go 1.27.0
 toolchain go1.27.4
 
 require (
-	github.com/compliance-framework/api v0.23.0-rc2
+	github.com/compliance-framework/api v0.23.0-rc3
 	github.com/compliance-framework/gooci v0.0.12
 	github.com/coreos/go-systemd/v22 v22.7.0
 	github.com/defenseunicorns/go-oscal v0.7.2
