@@ -113,6 +113,12 @@ in plugin config; the default mode, `report`, never fetches or applies one. Each
 `--instance-id` / `CCF_INSTANCE_ID`). See [configuration](./docs/configuration.md#remote-configuration) and
 [ADR 0003](./docs/adr/0003-remote-config-overlay.md).
 
+### Effector plugins
+
+Besides collector plugins, the agent can run effector plugins (`plugins.<name>.type: effector`), which act on effects
+sent by the API, such as posting a notification. They need `daemon: true`, `api.auth` and a top-level `effector` block
+with the listener the API delivers to. See [effector plugins](./docs/configuration.md#effector-plugins).
+
 ## Usage
 
 To run the agent, you must first build the agent, and then run it with the `agent` command. It is recommended,
@@ -127,6 +133,14 @@ go build -o ccf-agent main.go
 or even simpler:
 ```shell
 go run main.go agent --config PATH_TO_CONFIG_FILE
+```
+
+### Validate a configuration
+
+`validate` checks a configuration file as the agent does at startup and, for effector plugins, starts each one to check
+its plugin config and actions:
+```shell
+./ccf-agent validate --config PATH_TO_CONFIG_FILE [--skip-plugins]
 ```
 
 ### Submit evidence

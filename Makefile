@@ -32,16 +32,20 @@ help: ## Display this concise help, ie only the porcelain target.
 help-all: ## Display all help items, ie including plumbing targets.
 	@awk 'BEGIN {FS = ":.*#"; printf "\nUsage:\n  make \033[36m<target>\033[0m\n"} /^[a-zA-Z_0-9-]+:.*?#/ { printf "  \033[36m%-25s\033[0m %s\n", $$1, $$2 } /^##@/ { printf "\n\033[1m%s\033[0m\n", substr($$0, 5) } ' $(MAKEFILE_LIST)
 
+# protoc-gen-go formats its output with the Go it was built with, which can align comments
+# differently from the gofmt of the toolchain pinned in go.mod (Go 1.27 changed it), and CI
+# runs that gofmt over every file. So the generated code is gofmt-ed with the pinned toolchain.
 proto-gen: ## Generate objects from proto definitions
 	@buf generate
+	@"$$(go env GOROOT)/bin/gofmt" -w $$(find . -name '*.pb.go' -not -path './.git/*')
 
 .PHONY: check-proto
-check-proto: ## Check the committed generated proto code matches buf generate (skipped without buf)
+check-proto: ## Check the committed generated proto code matches make proto-gen (skipped without buf)
 	@if ! command -v buf >/dev/null 2>&1; then \
 		$(WARN) "buf is not installed; skipping the proto drift check"; \
 		exit 0; \
 	fi; \
-	buf generate; \
+	$(MAKE) --no-print-directory proto-gen; \
 	drift=$$(git status --porcelain -- '*.pb.go'); \
 	if [ -n "$$drift" ]; then \
 		$(ERR) "Generated proto code is out of date: run make proto-gen and commit the result"; \

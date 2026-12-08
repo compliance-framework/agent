@@ -33,6 +33,7 @@ import (
 
 	"github.com/compliance-framework/agent/internal"
 	"github.com/compliance-framework/agent/internal/agentstate"
+	effectorrt "github.com/compliance-framework/agent/internal/effector"
 	"github.com/compliance-framework/agent/internal/pluginlib"
 	"github.com/compliance-framework/agent/runner"
 	"github.com/compliance-framework/api/pkg/agentconfig"
@@ -75,6 +76,18 @@ type agentPlugin struct {
 	PolicyData      map[string]interface{} `mapstructure:"policy_data,omitempty"`
 	PolicyBehavior  map[string][]string    `mapstructure:"policy_behavior,omitempty"`
 	protocolSet     bool
+
+	// Type is plugins.<p>.type: "" or "collector" for collector plugins, "effector" for
+	// effector plugins. Effector plugins are never scheduled: the effector runtime runs them.
+	Type string
+	// effector is the env-resolved declared entry of an effector plugin (actions, timeouts,
+	// overrides); nil for collectors.
+	effector *agentconfig.Plugin
+}
+
+// isEffector reports whether p is an effector plugin.
+func (p *agentPlugin) isEffector() bool {
+	return p != nil && p.Type == agentconfig.PluginTypeEffector
 }
 
 type agentEvidenceConfig struct {
@@ -94,6 +107,9 @@ type agentConfig struct {
 	ApiConfig     *apiConfig              `mapstructure:"api"`
 	Plugins       map[string]*agentPlugin `mapstructure:"plugins"`
 	AgentEvidence *agentEvidenceConfig    `mapstructure:"agent_evidence"`
+	// Effector is the top-level effector block (listener and defaults); nil when no
+	// effector plugin is enabled.
+	Effector *agentconfig.Effector `mapstructure:"effector"`
 
 	// sync is what the heartbeat reports about the applied remote configuration (R11, R45).
 	// Read it with syncInfo; nil means the zero syncMeta.
@@ -133,6 +149,20 @@ func (ac *agentConfig) setSync(m syncMeta) {
 // https://github.com/hashicorp/go-hclog/blob/cb8687c9c619227eac510d0a76d23997fb6667d3/logger.go#L25
 func (ac *agentConfig) logVerbosity() int32 {
 	return int32(hclog.Info) - ac.Verbosity
+}
+
+// effectorPlugins returns the enabled effector plugins by name.
+func (ac *agentConfig) effectorPlugins() map[string]*agentPlugin {
+	out := map[string]*agentPlugin{}
+	if ac == nil {
+		return out
+	}
+	for name, p := range ac.Plugins {
+		if p.isEffector() {
+			out[name] = p
+		}
+	}
+	return out
 }
 
 func (ac *agentConfig) agentEvidenceEnabled() bool {
@@ -447,6 +477,12 @@ type AgentRunner struct {
 	// instanceID is this agent instance's stable ID (R31); set once at construction.
 	instanceID uuid.UUID
 
+	// effectors runs the effector plugins. It is created by the first configuration with an
+	// enabled effector plugin and outlives reloads: the listener keeps running and only
+	// changed plugins are touched (plugin-runtime.md#configuration-changes).
+	effectorsMu sync.Mutex
+	effectors   *effectorrt.Runtime
+
 	// protocolCache maps a plugin source to the protocol version its OCI annotations
 	// declared. It survives reloads so a registry outage during a reload cannot silently
 	// turn a v2 plugin into v1 (R32).
@@ -530,7 +566,8 @@ func (ar *AgentRunner) buildAPIClient(config *agentConfig, logger hclog.Logger) 
 		)
 	}
 
-	return sdk.NewClient(ar.httpClient, clientConfig)
+	// HeaderClient lets the effector runtime's raw effects list send its protocol header.
+	return sdk.NewClient(effectorrt.HeaderClient(ar.httpClient), clientConfig)
 }
 
 func (ar *AgentRunner) getAPIClient() *sdk.Client {
@@ -573,7 +610,10 @@ func (ar *AgentRunner) getLogger() hclog.Logger {
 func (ar *AgentRunner) resetPluginRunState(config *agentConfig) {
 	runs := map[string]pluginRunRecord{}
 	if config != nil {
-		for name := range config.Plugins {
+		for name, p := range config.Plugins {
+			if p.isEffector() {
+				continue // effector plugins have no scheduled runs
+			}
 			runs[name] = pluginRunRecord{Status: pluginRunStatusPending}
 		}
 	}
@@ -625,7 +665,7 @@ func (ar *AgentRunner) markPluginsWithSourceFailed(source string, err error) {
 	}
 
 	for name, pluginConfig := range config.Plugins {
-		if pluginConfig != nil && pluginConfig.Source == source {
+		if pluginConfig != nil && !pluginConfig.isEffector() && pluginConfig.Source == source {
 			ar.markPluginRunFinished(name, err)
 		}
 	}
@@ -853,7 +893,10 @@ func agentConfigurationHash(config *agentConfig) string {
 		normalized.AgentEvidence.EmitOnRunCompletion = config.agentEvidenceEmitOnRunCompletion()
 
 		pluginNames := make([]string, 0, len(config.Plugins))
-		for pluginName := range config.Plugins {
+		for pluginName, p := range config.Plugins {
+			if p.isEffector() {
+				continue // collector evidence labels don't change when effectors are added
+			}
 			pluginNames = append(pluginNames, pluginName)
 		}
 		sort.Strings(pluginNames)
@@ -1010,6 +1053,10 @@ func (ar *AgentRunner) Run(ctx context.Context) error {
 	logger.Debug("Pessimistically downloading plugins and policies worked successfully. Starting the agent.")
 
 	if config.Daemon {
+		if err := ar.applyEffectors(ctx, config); err != nil {
+			logger.Error("Error starting effector plugins", "error", err)
+			return err
+		}
 		return ar.runDaemon(ctx)
 	}
 
@@ -1034,7 +1081,7 @@ func (ar *AgentRunner) resolveProtocolsFor(ctx context.Context, config *agentCon
 	}
 
 	for pluginName, pluginConfig := range config.Plugins {
-		if pluginConfig == nil || pluginConfig.protocolSet || !internal.IsOCI(pluginConfig.Source) {
+		if pluginConfig == nil || pluginConfig.protocolSet || pluginConfig.isEffector() || !internal.IsOCI(pluginConfig.Source) {
 			continue
 		}
 
@@ -1116,6 +1163,9 @@ func (ar *AgentRunner) runDaemon(ctx context.Context) error {
 	select {
 	case sig := <-sigs:
 		logger.Info("received signal to terminate plugins and exit", "signal", sig)
+		// Effector deliveries stop now (503, /readyz fails); the effectors drain while the
+		// crons stop.
+		effectorsStopped := ar.beginShutdownEffectors()
 		logger.Debug("Stopping crons")
 		agentCronStopCtx := agentCron.Stop()
 		heartbeatCronStopCtx := heartbeatCron.Stop()
@@ -1124,6 +1174,7 @@ func (ar *AgentRunner) runDaemon(ctx context.Context) error {
 			logger.Warn("Timed out waiting for cron jobs to stop before plugin cleanup", "timeout", daemonCronStopTimeout)
 		}
 		logger.Debug("Shutting down plugins")
+		effectorsStopped()
 		ar.closePluginClients()
 		logger.Debug("Exiting")
 		ar.exitProcess(0)
@@ -1138,9 +1189,11 @@ func (ar *AgentRunner) runDaemon(ctx context.Context) error {
 		if sig != nil {
 			// A SIGINT/SIGTERM during the reload drain is not lost: it keeps its 30s (R33).
 			logger.Info("received signal during the reload drain; terminating plugins and exiting", "signal", sig)
+			effectorsStopped := ar.beginShutdownEffectors()
 			if !waitForCronStop(daemonCronStopTimeout, agentCronStopCtx, heartbeatCronStopCtx, agentEvidenceCronStopCtx) {
 				logger.Warn("Timed out waiting for cron jobs to stop before plugin cleanup", "timeout", daemonCronStopTimeout)
 			}
+			effectorsStopped()
 			ar.closePluginClients()
 			logger.Debug("Exiting")
 			ar.exitProcess(0)
@@ -1323,6 +1376,9 @@ func (ar *AgentRunner) setupCron(ctx context.Context) (*cron.Cron, error) {
 	jobCtx := context.WithoutCancel(ctx)
 
 	for pluginName, pluginConfig := range config.Plugins {
+		if pluginConfig.isEffector() {
+			continue // driven by effects, not schedules: the effector runtime runs it
+		}
 		currentPluginName := pluginName
 		currentPluginConfig := pluginConfig
 		var schedule string
@@ -1376,7 +1432,10 @@ func (ar *AgentRunner) runAllPlugins(ctx context.Context) error {
 	defer ar.closePluginClients()
 
 	pluginNames := make([]string, 0, len(config.Plugins))
-	for pluginName := range config.Plugins {
+	for pluginName, p := range config.Plugins {
+		if p.isEffector() {
+			continue // effector plugins never run one-shot (validation requires daemon: true)
+		}
 		pluginNames = append(pluginNames, pluginName)
 	}
 	sort.Strings(pluginNames)
@@ -1628,7 +1687,19 @@ func (ar *AgentRunner) SendHeartbeat(ctx context.Context, staticAgentUUID uuid.U
 	)
 	heartbeatCtx, cancel := context.WithTimeout(ctx, time.Second*30)
 	defer cancel()
-	err := client.Heartbeat.Create(heartbeatCtx, buildHeartbeat(config, staticAgentUUID, time.Now().UTC()))
+	hb := buildHeartbeat(config, staticAgentUUID, time.Now().UTC())
+	var err error
+	if effectors := ar.effectorRuntime(); effectors != nil && effectors.Running() {
+		// The effector block (the registration revision) needs the response: the delivery
+		// keys. It is nil until the runtime finished its startup fetch.
+		hb.Effector = effectors.HeartbeatBlock()
+		var resp *sdktypes.HeartbeatResponse
+		if resp, err = client.Heartbeat.Send(heartbeatCtx, hb); err == nil {
+			effectors.HandleHeartbeat(resp)
+		}
+	} else {
+		err = client.Heartbeat.Create(heartbeatCtx, hb)
+	}
 	if err != nil {
 		logger.Error("Error sending heartbeat via SDK", "error", err, "uuid", staticAgentUUID.String())
 		return err

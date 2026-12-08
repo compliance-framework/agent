@@ -15,8 +15,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/compliance-framework/agent/internal/agentstate"
+	effectorrt "github.com/compliance-framework/agent/internal/effector"
 	"github.com/compliance-framework/api/pkg/agentconfig"
 	"github.com/compliance-framework/api/sdk"
 	"github.com/fsnotify/fsnotify"
@@ -60,6 +63,9 @@ type candidate struct {
 	warnings []agentconfig.FieldError // R34 file-origin warnings
 	// plugins are the runtime's plugins with their agent library versions (R76).
 	plugins []agentconfig.PluginReport
+	// runErr is why the candidate failed to run, set before the run loop hands it to
+	// onRunFailed.
+	runErr error
 }
 
 // appliedRevision is the overlay revision the candidate applies, or nil for the file only.
@@ -467,24 +473,76 @@ func (rc *reconciler) recordFailure(target *agentstate.OverlayRecord, aerr *appl
 		return
 	}
 	if aerr.Status == agentconfig.StatusRejected {
-		msg := ""
-		if aerr.Err != nil {
-			msg = aerr.Err.Error()
-		}
-		rc.cache.Rejected = &agentstate.RejectedRecord{
-			Revision:        target.Revision,
-			ETag:            target.ETag,
-			OverlaySHA256:   overlayDigest(target.Overlay),
-			BaseFingerprint: rc.base.fingerprint,
-			Status:          aerr.Status,
-			Reason:          aerr.Reason,
-			Error:           msg,
-			Unsafe:          aerr.Unsafe,
-		}
-		rc.saveCache()
+		rc.rememberRejected(target, rc.base.fingerprint, aerr)
 		return
 	}
 	rc.startFailedBackoff(target, rc.base.fingerprint)
+}
+
+// rememberRejected remembers target as rejected on base baseFingerprint, so it isn't
+// prepared or run again until the base or the overlay changes.
+func (rc *reconciler) rememberRejected(target *agentstate.OverlayRecord, baseFingerprint string, aerr *applyError) {
+	msg := ""
+	if aerr.Err != nil {
+		msg = aerr.Err.Error()
+	}
+	rc.cache.Rejected = &agentstate.RejectedRecord{
+		Revision:        target.Revision,
+		ETag:            target.ETag,
+		OverlaySHA256:   overlayDigest(target.Overlay),
+		BaseFingerprint: baseFingerprint,
+		Status:          aerr.Status,
+		Reason:          aerr.Reason,
+		Error:           msg,
+		Unsafe:          aerr.Unsafe,
+	}
+	rc.saveCache()
+}
+
+// maxRefusedCause bounds the reported cause of a configuration a plugin refused, in bytes.
+// Only the first maxRefusedScan bytes of the plugin's text are scanned for secrets: the
+// cause never shows more than maxRefusedCause of them, and a secret that starts there ends
+// well before maxRefusedScan, so the scan sees it whole.
+const (
+	maxRefusedCause = 1 << 10
+	maxRefusedScan  = 64 << 10
+)
+
+// refusedCause is the reported cause of a configuration an effector plugin refused: its
+// error text, masked whole when it holds a secret (agentconfig.ScrubSecretText), then made
+// fit for the config report: the plugin's text is unbounded and may hold anything, and the
+// API refuses a report with a NUL (400) or over agentconfig.MaxReportBytes (413), which
+// would be resent on every poll.
+func refusedCause(err error) error {
+	msg := err.Error()
+	if len(msg) > maxRefusedScan {
+		msg = msg[:maxRefusedScan]
+	}
+	msg, _ = agentconfig.ScrubSecretText(msg)
+	return errors.New(reportText(msg, maxRefusedCause))
+}
+
+// reportText is s as valid UTF-8 without control characters (line breaks and tabs become
+// spaces), cut to at most max bytes with an ellipsis.
+func reportText(s string, max int) string {
+	s = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\r' || r == '\t':
+			return ' '
+		case unicode.IsControl(r):
+			return -1
+		}
+		return r
+	}, strings.ToValidUTF8(s, "\uFFFD"))
+	if len(s) <= max {
+		return s
+	}
+	const ellipsis = "…"
+	cut := max - len(ellipsis)
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + ellipsis
 }
 
 // startFailedBackoff starts (or doubles, for the same target and base) the retry delay of a
@@ -555,7 +613,7 @@ func (rc *reconciler) prepare(ctx context.Context, base *baseSnapshot, ov *agent
 		declared = merged
 	}
 
-	part := partitionByOrigin(declared.Validate(), touched)
+	part := partitionByOrigin(validateDeclared(declared), touched)
 	if len(part.overlay) > 0 || len(part.fatal) > 0 {
 		errs := agentconfig.ValidationErrors(append(append([]agentconfig.FieldError{}, part.overlay...), part.fatal...))
 		if ov == nil {
@@ -776,6 +834,7 @@ func (rc *reconciler) run(active *candidate, run runFunc) error {
 			if previous != nil {
 				rc.logger.Error("Configuration failed to run; falling back to the previous configuration", "error", runErr)
 				failedRun = active
+				failedRun.runErr = runErr
 				active, previous = previous, nil
 				continue
 			}
@@ -839,6 +898,10 @@ func (rc *reconciler) loop(ctx context.Context) {
 }
 
 // onRunFailed records that a prepared candidate failed to run (the run loop already fell back).
+// A configuration an effector plugin refused (effectorrt.IsRefused) fails the same way on
+// every retry: it is invalid-config with the plugin's (scrubbed) cause, and an overlay is
+// remembered as rejected for its base instead of being retried. Anything else is an
+// internal failure, backed off.
 func (rc *reconciler) onRunFailed(ctx context.Context, c *candidate) {
 	aerr := failed(agentconfig.ReasonInternal, errors.New("the configuration failed to start; running the previous configuration"))
 	if c != nil {
@@ -848,7 +911,16 @@ func (rc *reconciler) onRunFailed(ctx context.Context, c *candidate) {
 		if c.base != nil {
 			baseFingerprint = c.base.fingerprint
 		}
-		rc.startFailedBackoff(c.overlay, baseFingerprint)
+		switch {
+		case effectorrt.IsRefused(c.runErr) && c.overlay != nil:
+			aerr = rejected(agentconfig.ReasonInvalidConfig, refusedCause(c.runErr))
+			rc.rememberRejected(c.overlay, baseFingerprint, aerr)
+		case effectorrt.IsRefused(c.runErr):
+			aerr = failed(agentconfig.ReasonInvalidConfig, fmt.Errorf("config file: %w", refusedCause(c.runErr)))
+			rc.startFailedBackoff(nil, baseFingerprint)
+		default:
+			rc.startFailedBackoff(c.overlay, baseFingerprint)
+		}
 	}
 	if c != nil && c.overlay != nil {
 		if sameOverlay(rc.cache.Applied, c.overlay) {

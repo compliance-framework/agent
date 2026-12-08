@@ -10,7 +10,9 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
+	effectorrt "github.com/compliance-framework/agent/internal/effector"
 	"github.com/compliance-framework/api/pkg/agentconfig"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
@@ -55,6 +57,11 @@ var toleratedFileRules = []*regexp.Regexp{
 }
 
 func isToleratedFileRule(e agentconfig.FieldError) bool {
+	// Only a bad cron expression is tolerated: "effector plugins have no schedule" is at the
+	// same path but is a new rule, so it stays fatal.
+	if e.Code != agentconfig.FieldCodeCron {
+		return false
+	}
 	for _, re := range toleratedFileRules {
 		if re.MatchString(e.Path) {
 			return true
@@ -241,7 +248,7 @@ func baseFromViper(cmd *cobra.Command, v *viper.Viper, raw []byte) (*baseSnapsho
 		raw:        raw,
 		envSourced: envSourcedPointers(v),
 	}
-	part := partitionByOrigin(declared.Validate(), nil)
+	part := partitionByOrigin(validateDeclared(declared), nil)
 	if len(part.fatal) > 0 {
 		return nil, agentconfig.ValidationErrors(part.fatal)
 	}
@@ -249,6 +256,49 @@ func baseFromViper(cmd *cobra.Command, v *viper.Viper, raw []byte) (*baseSnapsho
 	base.skip = part.skip
 	base.fingerprint = agentconfig.Digest(declared, base.redactOpts()...)
 	return base, nil
+}
+
+// validateDeclared is agentconfig's validation plus the agent's own rule: an enabled effector
+// plugin needs api.auth. The effector runtime registers its actions and fetches effects as
+// the agent; without credentials every registration fails and is retried forever.
+func validateDeclared(c agentconfig.Config) error {
+	var errs agentconfig.ValidationErrors
+	if err := c.Validate(); err != nil && !errors.As(err, &errs) {
+		return err
+	}
+	// A partial auth block already has its own error.
+	if c.HasEnabledEffectorPlugin() && c.API != nil && !c.API.HasAuth() && !c.API.HasPartialAuth() {
+		errs = append(errs, agentconfig.FieldError{Path: "/api/auth", Code: agentconfig.FieldCodeRequired,
+			Message: "an enabled effector plugin needs api auth (client_id and client_secret): effectors register and fetch effects as the agent"})
+	}
+	errs = append(errs, reconcileIntervalErrors(c)...)
+	if len(errs) == 0 {
+		return nil
+	}
+	return errs
+}
+
+// reconcileIntervalErrors refuses a reconcile_interval under effectorrt.MinReconcileInterval,
+// in the effector defaults or on an effector plugin: the file at load and validate, and an
+// overlay (agentconfig classifies the key as data-only, so apply_safe would apply it). A
+// value that doesn't parse has agentconfig's own error.
+func reconcileIntervalErrors(c agentconfig.Config) []agentconfig.FieldError {
+	var errs []agentconfig.FieldError
+	check := func(ptr, value string) {
+		d, err := time.ParseDuration(strings.TrimSpace(value))
+		if err == nil && d > 0 && d < effectorrt.MinReconcileInterval {
+			errs = append(errs, agentconfig.FieldError{Path: ptr, Code: agentconfig.FieldCodeInvalidValue, Message: effectorrt.ReconcileIntervalError(d).Error()})
+		}
+	}
+	if c.Effector != nil {
+		check("/effector/defaults/reconcile_interval", c.Effector.Defaults.ReconcileInterval)
+	}
+	for _, name := range slices.Sorted(maps.Keys(c.Plugins)) {
+		if p := c.Plugins[name]; p != nil && p.IsEffector() {
+			check(agentconfig.Pointer("plugins", name, "reconcile_interval"), p.ReconcileInterval)
+		}
+	}
+	return errs
 }
 
 // validationPartition is the R34 split of a config's validation errors.
@@ -313,6 +363,10 @@ func touchedByOverlay(ptr string, touched []string) bool {
 // base's (file) value at the same pointer, the value is passed to the plugin unchanged, as on
 // main, and a warning is returned. An unset variable the overlay introduced still fails with
 // agentconfig.ErrEnvMissing; forbidden names always fail with agentconfig.ErrEnvForbidden.
+// Enabled effector plugins get no leniency: an unset variable in their config fails with
+// agentconfig.ErrEnvMissing, file or overlay, as it does in action config, instead of
+// reaching the plugin as a literal credential. A disabled effector plugin never runs, so it
+// keeps the leniency, as a collector does.
 func resolveEnv(declared, base agentconfig.Config, lookup func(string) (string, bool)) (agentconfig.Config, []agentconfig.FieldError, error) {
 	type literal struct{ plugin, key, value string }
 	var keep []literal
@@ -321,7 +375,7 @@ func resolveEnv(declared, base agentconfig.Config, lookup func(string) (string, 
 	copied := map[string]bool{} // plugins whose Config was copied into work
 	for _, name := range slices.Sorted(maps.Keys(declared.Plugins)) {
 		p := declared.Plugins[name]
-		if p == nil {
+		if p == nil || (p.IsEffector() && p.IsEnabled()) {
 			continue
 		}
 		for _, key := range slices.Sorted(maps.Keys(p.Config)) {
@@ -401,6 +455,10 @@ func toRuntime(c agentconfig.Config, skip map[string]string) (*agentConfig, erro
 			}
 		}
 	}
+	if c.Effector != nil && c.HasEnabledEffectorPlugin() {
+		ef := *c.Effector
+		out.Effector = &ef
+	}
 	if c.AgentEvidence != nil {
 		out.AgentEvidence = &agentEvidenceConfig{
 			Enabled:             cloneBool(c.AgentEvidence.Enabled),
@@ -426,6 +484,11 @@ func toRuntime(c agentconfig.Config, skip map[string]string) (*agentConfig, erro
 			Labels:          copyStringMapKeepEmpty(p.Labels),
 			PolicyData:      p.PolicyData,
 			PolicyBehavior:  p.PolicyBehavior,
+			Type:            p.Type,
+		}
+		if p.IsEffector() {
+			cp := *p
+			rp.effector = &cp
 		}
 		if p.Schedule != nil {
 			s := *p.Schedule
