@@ -46,7 +46,7 @@ make test                  # go test ./... with coverage; also run go test -race
 gofmt -l .                 # must print nothing: CI fails on any diff after go fmt
 go vet ./...
 make check-opa-version     # the agent's OPA version must equal the one compliance-framework/api requires
-make proto-gen             # buf generate; needs the buf CLI and network access to buf.build
+make proto-gen             # buf generate, then gofmt with the go.mod toolchain; needs buf and network access to buf.build
 make check-proto           # proto-gen, then fail on any diff; skipped when buf is not installed
 ```
 
