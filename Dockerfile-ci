@@ -17,7 +17,7 @@ FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad
 # image-scan:os-patches begin
 # Managed by compliance-framework/workflows image-scan (docs/image-scan.md#os-package-patches); removed once the base image ships the fixes.
 # hadolint ignore=DL3008
-RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade libpam-modules libpam-modules-bin libpam-runtime libpam0g zlib1g && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade libblkid1 libc-bin libc6 libmount1 libpam-modules libpam-modules-bin libpam-runtime libpam0g libsmartcols1 libuuid1 mount util-linux util-linux-extra zlib1g && rm -rf /var/lib/apt/lists/*
 # image-scan:os-patches end
  
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
