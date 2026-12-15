@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.10.0](https://github.com/compliance-framework/agent/compare/v0.9.7...v0.10.0) (2026-12-15)
+
+
+### Features
+
+* effectors ([#187](https://github.com/compliance-framework/agent/issues/187)) ([f354bd4](https://github.com/compliance-framework/agent/commit/f354bd4d23c7bcbc30047390070fd1429edf0edb))
+
+
+### Bug Fixes
+
+* **deps:** bump api to v0.23.0 ([#196](https://github.com/compliance-framework/agent/issues/196)) ([69562fc](https://github.com/compliance-framework/agent/commit/69562fc04e81f9467171260711aa47bb38be4788))
+* **deps:** bump api to v0.23.0-rc3 ([#190](https://github.com/compliance-framework/agent/issues/190)) ([918ef42](https://github.com/compliance-framework/agent/commit/918ef42bf037b2ad40b0284b9f95db07ad1f8f04))
+* **deps:** patch OS packages in debian:bookworm-slim (DEBIAN-CVE-2025-6020, DEBIAN-CVE-2026-136270, DEBIAN-CVE-2026-53613, DEBIAN-CVE-2026-53615, and 1 more) ([#192](https://github.com/compliance-framework/agent/issues/192)) ([f0a7719](https://github.com/compliance-framework/agent/commit/f0a7719e5085ec928f9ad6e46e836b2178a4ad0e))
+* **deps:** update all non-major dependencies ([#193](https://github.com/compliance-framework/agent/issues/193)) ([67fbfd0](https://github.com/compliance-framework/agent/commit/67fbfd05427d905ea23b6227714fe351012b88a7))
+* **deps:** update security fixes (gomod) [security] ([#194](https://github.com/compliance-framework/agent/issues/194)) ([e78f36b](https://github.com/compliance-framework/agent/commit/e78f36b813b53f0a90243c3dfa0ec8bd0b0597f0))
+* **effector:** rename nul.go so the module can be zipped ([#189](https://github.com/compliance-framework/agent/issues/189)) ([a4259c7](https://github.com/compliance-framework/agent/commit/a4259c76d9f42a95cfeb91979e80e66566fe3b13))
+
 ## [0.9.7](https://github.com/compliance-framework/agent/compare/v0.9.6...v0.9.7) (2026-12-02)
 
 
