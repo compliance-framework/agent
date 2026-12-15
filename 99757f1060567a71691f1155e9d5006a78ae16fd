@@ -1,0 +1,4 @@
+lisa-design:
+- Only go.mod/go.sum change: go get api@v0.23.0 + go mod tidy. The transitive upgrades (aws-sdk-go-v2, cedar-go, jwx, etc.) are MVS minimums from the api module, not hand-picked bumps.
+- OPA v1.23.0 comes from the api's requirement, so check-opa-version compares equal versions; no Makefile/Dockerfile literal holds the OPA version.
+- The 16 golangci-lint findings (errcheck, deprecated opa/ast and opa/rego imports) exist on origin/main too; left out of this dependency-only PR.
