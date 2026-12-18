@@ -23,7 +23,7 @@ COPY --from=builder /app/concom /app/concom
 # c7n's venv is uv's and has no pip, so uv is mounted for this step only. Drop each pin once a c7n
 # release ships that version or newer. Ubuntu's pip/setuptools wheels only serve `python3 -m venv`.
 USER root
-RUN --mount=from=ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9,source=/uv,target=/usr/local/bin/uv \
+RUN --mount=from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f,source=/uv,target=/usr/local/bin/uv \
     uv pip install --python /src/.venv/bin/python --no-cache \
       aiohttp==3.14.4 \
       certifi==2026.10.19 \
