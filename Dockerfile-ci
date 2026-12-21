@@ -14,11 +14,6 @@ ARG VERSION=dev
 RUN CGO_ENABLED=0 go build -ldflags "-X main.version=${VERSION}" -o concom main.go
 
 FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS final
-# image-scan:os-patches begin
-# Managed by compliance-framework/workflows image-scan (docs/image-scan.md#os-package-patches); removed once the base image ships the fixes.
-# hadolint ignore=DL3008
-RUN apt-get update && apt-get install -y --no-install-recommends --only-upgrade libblkid1 libc-bin libc6 libmount1 libpam-modules libpam-modules-bin libpam-runtime libpam0g libsmartcols1 libuuid1 login mount passwd util-linux util-linux-extra zlib1g && rm -rf /var/lib/apt/lists/*
-# image-scan:os-patches end
  
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
   && rm -rf /var/lib/apt/lists/*
