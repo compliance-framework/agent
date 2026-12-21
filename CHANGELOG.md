@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.1](https://github.com/compliance-framework/agent/compare/v0.10.0...v0.10.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **deps:** patch OS packages in debian:bookworm-slim (DEBIAN-CVE-2025-6020, DEBIAN-CVE-2026-136270, DEBIAN-CVE-2026-150246, DEBIAN-CVE-2026-53613, and 2 more) ([#199](https://github.com/compliance-framework/agent/issues/199)) ([64ae023](https://github.com/compliance-framework/agent/commit/64ae023e1749be604f8b9f86ebbd49fda7e4c501))
+* **deps:** update all non-major dependencies ([#197](https://github.com/compliance-framework/agent/issues/197)) ([2741438](https://github.com/compliance-framework/agent/commit/274143846c956920c01c576ad1ca8c4f2e5b16c4))
+* **deps:** update all non-major dependencies ([#200](https://github.com/compliance-framework/agent/issues/200)) ([c2b96e4](https://github.com/compliance-framework/agent/commit/c2b96e4b3966b50968fddf60042c16835d762cc8))
+
 ## [0.10.0](https://github.com/compliance-framework/agent/compare/v0.9.7...v0.10.0) (2026-12-15)
 
 
